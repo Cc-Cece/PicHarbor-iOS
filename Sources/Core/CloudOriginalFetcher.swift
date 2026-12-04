@@ -159,28 +159,13 @@ final class CloudOriginalFetcher: ObservableObject {
             var nextIdx = 0
 
             await withTaskGroup(of: (Int, CloudFetchItemState, PHAsset?).self) { group in
-                @MainActor
-                func scheduleNext(_ group: inout TaskGroup<(Int, CloudFetchItemState, PHAsset?)>) {
-                    while active < maxWorkers && nextIdx < self.queue.count && !Task.isCancelled && !self.paused {
-                        let idx = nextIdx
-                        nextIdx += 1
-                        guard self.queue[idx].state == .queued else { continue }
-                        self.refreshDeviceConditions()
-                        if !self.conditionsSatisfied() {
-                            self.paused = true
-                            return
-                        }
-                        self.queue[idx].state = .fetching
-                        let localID = self.queue[idx].localIdentifier
-                        active += 1
-                        group.addTask(priority: .utility) {
-                            let result = await Self.fetchAssetOriginal(localIdentifier: localID)
-                            return (idx, result.state, result.asset)
-                        }
+                while active < maxWorkers, let (idx, localID) = self.dequeueNextIfReady(from: &nextIdx) {
+                    active += 1
+                    group.addTask(priority: .utility) {
+                        let result = await Self.fetchAssetOriginal(localIdentifier: localID)
+                        return (idx, result.state, result.asset)
                     }
                 }
-
-                scheduleNext(&group)
                 for await (idx, state, asset) in group {
                     active = max(0, active - 1)
                     if idx < self.queue.count {
@@ -192,8 +177,12 @@ final class CloudOriginalFetcher: ObservableObject {
                     if (self.doneCount + self.failedCount + self.skippedCount) % 10 == 0 {
                         self.persistQueue()
                     }
-                    if !Task.isCancelled && !self.paused {
-                        scheduleNext(&group)
+                    while active < maxWorkers, let (nextItemIdx, nextLocalID) = self.dequeueNextIfReady(from: &nextIdx) {
+                        active += 1
+                        group.addTask(priority: .utility) {
+                            let result = await Self.fetchAssetOriginal(localIdentifier: nextLocalID)
+                            return (nextItemIdx, result.state, result.asset)
+                        }
                     }
                 }
             }
@@ -232,6 +221,22 @@ final class CloudOriginalFetcher: ObservableObject {
         queue.removeAll()
         statusMessage = ""
         persistQueue()
+    }
+
+    private func dequeueNextIfReady(from nextIdx: inout Int) -> (Int, String)? {
+        while nextIdx < queue.count && !Task.isCancelled && !paused {
+            let idx = nextIdx
+            nextIdx += 1
+            guard queue[idx].state == .queued else { continue }
+            refreshDeviceConditions()
+            if !conditionsSatisfied() {
+                paused = true
+                return nil
+            }
+            queue[idx].state = .fetching
+            return (idx, queue[idx].localIdentifier)
+        }
+        return nil
     }
 
     private func conditionsSatisfied() -> Bool {
