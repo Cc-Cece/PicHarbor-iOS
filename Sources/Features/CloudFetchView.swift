@@ -48,7 +48,7 @@ struct CloudFetchView: View {
                 Toggle(L10n.text("仅在充电时拉取"), isOn: $fetcher.chargingOnly)
             }
 
-            Section(L10n.text("拉取进度")) {
+            Section {
                 if fetcher.totalCount > 0 {
                     ProgressView(value: fetcher.fraction) {
                         Text(L10n.text("已完成 {0}/{1} · 失败 {2}", [String(fetcher.doneCount), String(fetcher.totalCount), String(fetcher.failedCount)]))
@@ -77,6 +77,8 @@ struct CloudFetchView: View {
                         Button(L10n.text("清空队列"), role: .destructive) { fetcher.clearQueue() }
                     }
                 }
+            } header: {
+                Text(L10n.text("拉取进度"))
             } footer: {
                 Text(L10n.text("此功能与传输/备份解耦，仅把 iCloud 原图拉取到系统照片库，不删除任何本地照片。受 iOS 后台限制建议前台运行；若开启了系统「优化储存空间」，拉下来的原图仍可能被系统回收，建议拉完尽快备份或开启「下载并保留原件」。"))
             }

@@ -26,7 +26,7 @@ struct LiveLinkScope: Codable {
               (value.mode != "advanced" || !value.albums.isEmpty), (10...1024).contains(value.minImageKb) else { throw LiveLinkScopeError.invalid }
         if value.dateEnabled {
             for date in [value.from, value.to].compactMap({ $0 }).filter({ !$0.isEmpty }) {
-                guard let parsed = formatter.date(from: date), formatter.string(from: parsed) == date else { throw LiveLinkScopeError.invalid }
+                guard let parsed = parseDate(date), formatDate(parsed) == date else { throw LiveLinkScopeError.invalid }
             }
             if let from = value.from, let to = value.to, !from.isEmpty, !to.isEmpty, from > to { throw LiveLinkScopeError.invalid }
         }
