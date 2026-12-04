@@ -37,14 +37,6 @@ struct LibraryView: View {
         case .cloud: return localScanner.isLocalCached(asset) != true
         }
     }
-    private func backupCount(_ mode: LibraryBackupFilter) -> Int {
-        model.library.filteredAssets(album: album, media: filter, backup: mode, account: model.account, completed: model.completedAssets)
-            .reduce(0) { $0 + (matchesAvailability($1, availabilityFilter) ? 1 : 0) }
-    }
-    private func availabilityCount(_ mode: LibraryAvailabilityFilter) -> Int {
-        model.library.filteredAssets(album: album, media: filter, backup: backupFilter, account: model.account, completed: model.completedAssets)
-            .reduce(0) { $0 + (matchesAvailability($1, mode) ? 1 : 0) }
-    }
     var assets: [PHAsset] {
         model.library.filteredAssets(album: album, media: filter, backup: backupFilter, account: model.account, completed: model.completedAssets)
             .filter { matchesAvailability($0, availabilityFilter) }
@@ -65,18 +57,24 @@ struct LibraryView: View {
                 }.padding(.horizontal).padding(.vertical, 10)
                 Picker(L10n.text("备份状态"), selection: $backupFilter) {
                     ForEach(LibraryBackupFilter.allCases) { value in
-                        Text("\(value.title) (\(backupCount(value)))").tag(value)
+                        Text(value.title).tag(value)
                     }
                 }.pickerStyle(.segmented).padding(.horizontal).accessibilityIdentifier("library.backupFilter")
                 Picker(L10n.text("存储位置"), selection: $availabilityFilter) {
                     ForEach(LibraryAvailabilityFilter.allCases) { value in
-                        Text("\(value.title) (\(availabilityCount(value)))").tag(value)
+                        Text(value.title).tag(value)
                     }
                 }.pickerStyle(.segmented).padding(.horizontal).padding(.top, 6).accessibilityIdentifier("library.availabilityFilter")
-                Text(L10n.text("备份状态以当前账号的记录为准。")).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.vertical, 6)
+                HStack {
+                    Text(L10n.text("备份状态以当前账号的记录为准。")).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if localScanner.isIncomplete {
+                        Text(L10n.text("统计中…")).font(.caption).foregroundStyle(.secondary)
+                    }
+                }.padding(.horizontal).padding(.vertical, 6)
                 if assets.isEmpty { ContentUnavailableView(L10n.text("没有可显示的项目"), systemImage: "photo", description: Text(L10n.text("调整筛选条件或相册访问权限。"))) }
                 else {
-                    PhotoGrid(assets: assets, revisionKey: "\(model.library.revision):\(album):\(filter):\(backupFilter.rawValue):\(availabilityFilter.rawValue):\(localScanner.scannedCount):\(model.account):\(backupFilter == .all ? 0 : model.completedAssets.revision)", manager: model.library.images, selecting: selecting, selected: selected, states: model.assetStates, account: model.account) { asset in
+                    PhotoGrid(assets: assets, revisionKey: "\(album):\(filter):\(backupFilter.rawValue):\(availabilityFilter.rawValue):\(model.account):\(backupFilter == .all ? 0 : model.completedAssets.revision)", manager: model.library.images, selecting: selecting, selected: selected, states: model.assetStates, account: model.account) { asset in
                         if selecting {
                             if selected.contains(asset.localIdentifier) { selected.remove(asset.localIdentifier) } else { selected.insert(asset.localIdentifier) }
                         } else { detail = AssetSelection(asset: asset) }
@@ -153,47 +151,114 @@ private struct PhotoGrid: UIViewRepresentable {
         let grid = UICollectionView(frame: .zero, collectionViewLayout: layout)
         grid.backgroundColor = .systemBackground
         grid.register(PhotoCell.self, forCellWithReuseIdentifier: "photo")
-        grid.dataSource = context.coordinator; grid.delegate = context.coordinator
+        grid.delegate = context.coordinator
+        context.coordinator.attach(to: grid)
         return grid
     }
     func updateUIView(_ grid: UICollectionView, context: Context) {
         let previous = context.coordinator.parent
         context.coordinator.parent = self
-        if previous.languageCode != languageCode || previous.revisionKey != revisionKey { grid.reloadData() }
-        else {
-            for path in grid.indexPathsForVisibleItems {
-                guard path.item < assets.count, let cell = grid.cellForItem(at: path) as? PhotoCell else { continue }
-                cell.badge.text = selecting ? (selected.contains(assets[path.item].localIdentifier) ? "✓" : "○") : ""
-                cell.applyState(state(for: assets[path.item]), selecting: selecting, skipped: states[assets[path.item].localIdentifier]?.skipped == true)
-                cell.accessibilityTraits = selected.contains(assets[path.item].localIdentifier) ? [.button, .selected] : .button
-            }
+        context.coordinator.applySnapshot(assets: assets, languageChanged: previous.languageCode != languageCode)
+        for path in grid.indexPathsForVisibleItems {
+            guard let id = context.coordinator.dataSource?.itemIdentifier(for: path),
+                  let asset = context.coordinator.assetsByID[id],
+                  let cell = grid.cellForItem(at: path) as? PhotoCell else { continue }
+            cell.badge.text = selecting ? (selected.contains(id) ? "✓" : "○") : ""
+            cell.applyState(state(for: asset), selecting: selecting, skipped: states[id]?.skipped == true)
+            cell.accessibilityTraits = selected.contains(id) ? [.button, .selected] : .button
         }
     }
     func state(for asset: PHAsset) -> JobState? {
         guard let value = states[asset.localIdentifier], value.account == account, value.revision == PhotoLibrary.stamp(asset) else { return nil }
         return value.state
     }
-    final class Coordinator: NSObject, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
+    final class Coordinator: NSObject, UICollectionViewDelegateFlowLayout {
         var parent: PhotoGrid
+        var dataSource: UICollectionViewDiffableDataSource<Int, String>?
+        var assetsByID: [String: PHAsset] = [:]
+        var appliedIDs: [String] = []
         init(_ parent: PhotoGrid) { self.parent = parent }
-        func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int { parent.assets.count }
+
+        func attach(to grid: UICollectionView) {
+            dataSource = UICollectionViewDiffableDataSource<Int, String>(collectionView: grid) { [weak self] collectionView, indexPath, id in
+                let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "photo", for: indexPath) as! PhotoCell
+                guard let self, let asset = self.assetsByID[id] else { return cell }
+                cell.configure(asset, manager: self.parent.manager)
+                cell.badge.text = self.parent.selecting ? (self.parent.selected.contains(id) ? "✓" : "○") : ""
+                cell.applyState(self.parent.state(for: asset), selecting: self.parent.selecting, skipped: self.parent.states[id]?.skipped == true)
+                cell.accessibilityTraits = self.parent.selected.contains(id) ? [.button, .selected] : .button
+                return cell
+            }
+            applySnapshot(assets: parent.assets, languageChanged: false)
+        }
+
+        func applySnapshot(assets: [PHAsset], languageChanged: Bool) {
+            var map: [String: PHAsset] = [:]
+            map.reserveCapacity(assets.count)
+            var ids: [String] = []
+            ids.reserveCapacity(assets.count)
+            for asset in assets {
+                let id = asset.localIdentifier
+                if map[id] == nil {
+                    map[id] = asset
+                    ids.append(id)
+                }
+            }
+            assetsByID = map
+            guard ids != appliedIDs || languageChanged else { return }
+            appliedIDs = ids
+            var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
+            snapshot.appendSections([0])
+            snapshot.appendItems(ids, toSection: 0)
+            dataSource?.apply(snapshot, animatingDifferences: false)
+        }
+
         func collectionView(_ grid: UICollectionView, layout collectionViewLayout: UICollectionViewLayout, sizeForItemAt indexPath: IndexPath) -> CGSize {
             let width = max(1, floor((grid.bounds.width - 4) / 3)); return CGSize(width: width, height: width)
         }
-        func collectionView(_ grid: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
-            let cell = grid.dequeueReusableCell(withReuseIdentifier: "photo", for: indexPath) as! PhotoCell
-            let asset = parent.assets[indexPath.item]
-            cell.configure(asset, manager: parent.manager)
-            cell.badge.text = parent.selecting ? (parent.selected.contains(asset.localIdentifier) ? "✓" : "○") : ""
-            cell.applyState(parent.state(for: asset), selecting: parent.selecting, skipped: parent.states[asset.localIdentifier]?.skipped == true)
-            cell.accessibilityTraits = parent.selected.contains(asset.localIdentifier) ? [.button, .selected] : .button
-            return cell
+
+        func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+            guard let id = dataSource?.itemIdentifier(for: indexPath), let asset = assetsByID[id] else { return }
+            parent.tapped(asset)
         }
-        func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) { parent.tapped(parent.assets[indexPath.item]) }
+
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            Task { @MainActor in LocalAvailabilityScanner.shared.setGridScrolling(true) }
+        }
+
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            if !decelerate {
+                notifyScrollStopped(scrollView)
+            }
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            notifyScrollStopped(scrollView)
+        }
+
+        private func notifyScrollStopped(_ scrollView: UIScrollView) {
+            var visibleIDs = Set<String>()
+            if let grid = scrollView as? UICollectionView {
+                for path in grid.indexPathsForVisibleItems {
+                    if let id = dataSource?.itemIdentifier(for: path) {
+                        visibleIDs.insert(id)
+                    }
+                }
+            }
+            Task { @MainActor in
+                LocalAvailabilityScanner.shared.updateVisiblePriorityIDs(visibleIDs)
+                LocalAvailabilityScanner.shared.setGridScrolling(false)
+            }
+        }
     }
 }
 
 private final class PhotoCell: UICollectionViewCell {
+    private static let thumbnailCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 800
+        return c
+    }()
     let image = UIImageView(), badge = UILabel(), subtitle = UILabel()
     let cloud = UIImageView()
     var request: PHImageRequestID?
@@ -230,13 +295,23 @@ private final class PhotoCell: UICollectionViewCell {
         request = nil; representedID = ""; image.image = nil
     }
     func configure(_ asset: PHAsset, manager: PHCachingImageManager) {
-        if let request { self.manager?.cancelImageRequest(request) }
-        self.manager = manager; representedID = asset.localIdentifier
+        let id = asset.localIdentifier
         subtitle.text = asset.mediaType == .video ? String(format: "%d:%02d", Int(asset.duration) / 60, Int(asset.duration) % 60) : asset.mediaSubtypes.contains(.photoLive) ? "◉ LIVE" : ""
         accessibilityLabel = "\(asset.mediaType == .video ? "视频" : asset.mediaSubtypes.contains(.photoLive) ? "Live Photo" : "照片")，\(asset.creationDate.map { L10n.date($0, time: .short) } ?? "")"
+        if representedID == id && image.image != nil { return }
+        if let request { self.manager?.cancelImageRequest(request) }
+        self.manager = manager; representedID = id
+        if let cached = Self.thumbnailCache.object(forKey: id as NSString) {
+            image.image = cached
+            return
+        }
         let options = PHImageRequestOptions(); options.deliveryMode = .opportunistic; options.resizeMode = .fast; options.isNetworkAccessAllowed = false
-        request = manager.requestImage(for: asset, targetSize: CGSize(width: 360, height: 360), contentMode: .aspectFill, options: options) { [weak self] image, _ in
-            DispatchQueue.main.async { if self?.representedID == asset.localIdentifier { self?.image.image = image } }
+        request = manager.requestImage(for: asset, targetSize: CGSize(width: 360, height: 360), contentMode: .aspectFill, options: options) { [weak self] delivered, _ in
+            guard let delivered else { return }
+            Self.thumbnailCache.setObject(delivered, forKey: id as NSString)
+            DispatchQueue.main.async {
+                if self?.representedID == id { self?.image.image = delivered }
+            }
         }
     }
 }

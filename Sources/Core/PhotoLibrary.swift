@@ -21,6 +21,7 @@ final class PhotoLibrary: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     let images = PHCachingImageManager()
     private var registered = false
     private var refreshingAgain = false
+    private var lastFetchResult: PHFetchResult<PHAsset>?
     private var cachedScope: (ids: [String], revision: Int, assets: [PHAsset])?
     private struct FilterKey: Equatable {
         var libraryRevision: Int
@@ -54,6 +55,7 @@ final class PhotoLibrary: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         let historyToken = PHPhotoLibrary.shared().currentChangeToken
         changedIdentifiers = []
         historyAvailable = false
+        var updatedIDs = Set<String>()
         if let data = UserDefaults.standard.data(forKey: "photoChangeToken"),
            let previous = try? NSKeyedUnarchiver.unarchivedObject(ofClass: PHPersistentChangeToken.self, from: data) {
             do {
@@ -62,24 +64,29 @@ final class PhotoLibrary: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
                     let details = try change.changeDetails(for: .asset)
                     changedIdentifiers.formUnion(details.insertedLocalIdentifiers)
                     changedIdentifiers.formUnion(details.updatedLocalIdentifiers)
+                    updatedIDs.formUnion(details.updatedLocalIdentifiers)
                 }
                 historyAvailable = true
             } catch { /* Expired/unavailable history uses the complete reconciliation below. */ }
         }
+        if !updatedIDs.isEmpty {
+            LocalAvailabilityScanner.shared.invalidate(assetIDs: updatedIDs)
+        }
         if !registered { PHPhotoLibrary.shared().register(self); registered = true }
-        let snapshot = await Task.detached(priority: .userInitiated) { () -> ([PHAsset], [LibraryAlbum]) in
+        let snapshot = await Task.detached(priority: .userInitiated) { () -> (PHFetchResult<PHAsset>, [PHAsset], [LibraryAlbum]) in
             let options = PHFetchOptions()
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+            let fetchResult = PHAsset.fetchAssets(with: options)
             var values: [PHAsset] = []
-            PHAsset.fetchAssets(with: options).enumerateObjects { asset, _, _ in values.append(asset) }
+            fetchResult.enumerateObjects { asset, _, _ in values.append(asset) }
             var groups: [LibraryAlbum] = []
             PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil).enumerateObjects { collection, _, _ in
                 groups.append(LibraryAlbum(id: collection.localIdentifier, title: collection.localizedTitle ?? L10n.text("相簿"), count: PHAsset.fetchAssets(in: collection, options: nil).count))
             }
-            return (values, groups.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending })
+            return (fetchResult, values, groups.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending })
         }.value
-        assets = snapshot.0; albums = snapshot.1; revision += 1; refreshing = false
+        lastFetchResult = snapshot.0; assets = snapshot.1; albums = snapshot.2; revision += 1; refreshing = false
         if let encoded = try? NSKeyedArchiver.archivedData(withRootObject: historyToken, requiringSecureCoding: true) {
             UserDefaults.standard.set(encoded, forKey: "photoChangeToken")
         }
@@ -87,7 +94,17 @@ final class PhotoLibrary: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         if refreshingAgain { refreshingAgain = false; await refresh() }
     }
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
-        Task { @MainActor [weak self] in await self?.refresh() }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let fetchResult = self.lastFetchResult,
+               let details = changeInstance.changeDetails(for: fetchResult) {
+                let changedIDs = Set(details.changedObjects.map(\.localIdentifier))
+                if !changedIDs.isEmpty {
+                    LocalAvailabilityScanner.shared.invalidate(assetIDs: changedIDs)
+                }
+            }
+            await self.refresh()
+        }
     }
     func scope(_ settings: BackupSettings) -> [PHAsset] {
         guard !settings.selectedAlbums.isEmpty else { return assets }

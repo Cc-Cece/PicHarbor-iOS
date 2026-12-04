@@ -116,7 +116,12 @@ struct BackupDashboard: View {
                         Spacer()
                         metric(L10n.text("本地待上传"), model.activeCount)
                         Spacer()
-                        metric(L10n.text("可访问"), localScanner.localOriginalCount)
+                        VStack(alignment: .leading, spacing: 2) {
+                            metric(L10n.text("可访问"), localScanner.localOriginalCount)
+                            if localScanner.isIncomplete {
+                                Text(L10n.text("统计中…")).font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     if localScanner.localOriginalCount > 0 {
                         ProgressView(

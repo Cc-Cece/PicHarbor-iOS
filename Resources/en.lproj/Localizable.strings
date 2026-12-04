@@ -941,3 +941,4 @@
 "拉取失败原因" = "Fetch Failure Reasons";
 "没有未下载的 iCloud 媒体" = "No Cloud-Only Media";
 "图库中所有可见项目的原图均已在本地。" = "All visible items in your library already have local originals.";
+"统计中…" = "Counting…";
