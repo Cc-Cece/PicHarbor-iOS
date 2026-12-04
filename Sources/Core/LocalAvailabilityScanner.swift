@@ -47,6 +47,21 @@ final class LocalAvailabilityScanner: ObservableObject {
         return entry.local
     }
 
+    /// Returns whether all required original resources (including paired video for Live Photos)
+    /// are materialized locally on device, probing on-demand if not yet cached.
+    func isLocallyAvailable(_ asset: PHAsset) async -> Bool {
+        if let cached = isLocalCached(asset) { return cached }
+        let available = await Self.probePrimaryLocal(asset)
+        let s = Self.stamp(for: asset)
+        let prev = cache[asset.localIdentifier]
+        cache[asset.localIdentifier] = CacheEntry(stamp: s, local: available)
+        if prev == nil {
+            if available { localOriginalCount += 1 } else { cloudOnlyCount += 1 }
+            scannedCount += 1
+        }
+        return available
+    }
+
     func cloudOnlyAssets(in assets: [PHAsset]) -> [PHAsset] {
         assets.filter { isLocalCached($0) == false }
     }
@@ -153,14 +168,27 @@ final class LocalAvailabilityScanner: ObservableObject {
         }
     }
 
-    /// Probes whether the primary original resource is readable locally without network access.
+    /// Probes whether all required original resources (still + paired video for Live Photos,
+    /// primary resource otherwise) are readable locally without network access.
     /// Cancels immediately upon receiving the first non-empty chunk so zero full-file I/O occurs.
     nonisolated static func probePrimaryLocal(_ asset: PHAsset) async -> Bool {
-        let primary: PHAssetResource? = autoreleasepool {
-            AssetInformation.resources(asset).first
+        let required: [PHAssetResource] = autoreleasepool {
+            let all = AssetInformation.resources(asset)
+            if asset.mediaSubtypes.contains(.photoLive) {
+                return all
+            }
+            return all.first.map { [$0] } ?? []
         }
-        guard let primary else { return false }
-        return await withCheckedContinuation { continuation in
+        guard !required.isEmpty else { return false }
+        for resource in required {
+            let ok = await probeResourceLocal(resource)
+            if !ok { return false }
+        }
+        return true
+    }
+
+    nonisolated private static func probeResourceLocal(_ resource: PHAssetResource) async -> Bool {
+        await withCheckedContinuation { continuation in
             let lock = NSLock()
             var finished = false
             var requestID: PHAssetResourceDataRequestID?
@@ -174,7 +202,7 @@ final class LocalAvailabilityScanner: ObservableObject {
             }
             let options = PHAssetResourceRequestOptions()
             options.isNetworkAccessAllowed = false
-            let id = PHAssetResourceManager.default().requestData(for: primary, options: options, dataReceivedHandler: { chunk in
+            let id = PHAssetResourceManager.default().requestData(for: resource, options: options, dataReceivedHandler: { chunk in
                 if !chunk.isEmpty {
                     let cancelID = lock.withLock { requestID }
                     if let cancelID { PHAssetResourceManager.default().cancelDataRequest(cancelID) }

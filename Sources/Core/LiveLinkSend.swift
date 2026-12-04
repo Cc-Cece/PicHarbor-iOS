@@ -240,7 +240,6 @@ final class LiveLinkController: ObservableObject {
     @Published var hadCount = 0
     @Published var failedCount = 0
     @Published var started = false
-    @Published var allowCloud = false
     @Published var incomingCount = 0
     @Published var incomingTitle = ""
     @Published var incomingScope: String?
@@ -319,7 +318,7 @@ final class LiveLinkController: ObservableObject {
             // item: its photo + paired video travel together.
             try await http.accept(connection: link, offerId: offerId)
             do {
-                if !assets.isEmpty { try await transfer(link, assets: assets, allowCloud: allowCloud) }
+                if !assets.isEmpty { try await transfer(link, assets: assets) }
                 try? await http.finish(connection: link, offerId: offerId, success: failedCount == 0 && skipped == 0, error: failedCount > 0 || skipped > 0 ? L10n.text("部分原件未能发送，请检查权限及云端原件设置后重试。") : nil)
             } catch {
                 try? await http.finish(connection: link, offerId: offerId, success: false, error: error.localizedDescription)
@@ -357,9 +356,8 @@ final class LiveLinkController: ObservableObject {
         }
     }
 
-    func send(host: String, port: String, prefix: String, code: String, scanned: String?, assets: [PHAsset], allowCloud: Bool, alts: [String] = []) {
+    func send(host: String, port: String, prefix: String, code: String, scanned: String?, assets: [PHAsset], alts: [String] = []) {
         guard !busy else { return }
-        self.allowCloud = allowCloud
         let paired = LiveLinkStore.computer() != nil
         let usable = LiveLinkIdentityFile.report().usable
         let formEmpty = host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -400,7 +398,7 @@ final class LiveLinkController: ObservableObject {
                 return
             }
             do {
-                try await transfer(link, assets: assets, allowCloud: allowCloud)
+                try await transfer(link, assets: assets)
                 try? await http.finish(connection: link, offerId: offerId, success: failedCount == 0 && skipped == 0, error: failedCount > 0 || skipped > 0 ? L10n.text("部分原件未能发送，请检查权限及云端原件设置后重试。") : nil)
             } catch {
                 try? await http.finish(connection: link, offerId: offerId, success: false, error: error.localizedDescription)
@@ -626,7 +624,7 @@ final class LiveLinkController: ObservableObject {
         return criteria.select(assets, groups: groups, known: known)
     }
 
-    private func transfer(_ link: LiveLinkConnection, assets: [PHAsset], allowCloud: Bool) async throws {
+    private func transfer(_ link: LiveLinkConnection, assets: [PHAsset]) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PicHarborLiveLink-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer {
@@ -679,9 +677,14 @@ final class LiveLinkController: ObservableObject {
                 fraction = Double(index + 1) / Double(max(total, 1))
                 continue
             }
+            if LocalAvailabilityScanner.shared.isLocalCached(asset) == false {
+                skipped += 1
+                fraction = Double(index + 1) / Double(max(total, 1))
+                continue
+            }
             status = L10n.text("正在准备并核对文件…")
             fraction = Double(index) / Double(max(total, 1))
-            let prepared = try await prepare(asset, directory: directory, allowCloud: allowCloud)
+            let prepared = try await prepare(asset, directory: directory)
             if prepared.isEmpty { continue }
             status = L10n.text("正在发送 {0}/{1}", [String(index + 1), String(total)])
             let response = try await http.manifest(connection: link, model: model, items: prepared.map(\.item))
@@ -710,8 +713,8 @@ final class LiveLinkController: ObservableObject {
         currentFile = ""
     }
 
-    /// One asset, or both parts of one Live Photo, is exported and manifested together.
-    private func prepare(_ asset: PHAsset, directory: URL, allowCloud: Bool) async throws -> [LiveLinkFiles.Prepared] {
+    /// One asset, or both parts of one Live Photo, is exported and manifested together (local originals only).
+    private func prepare(_ asset: PHAsset, directory: URL) async throws -> [LiveLinkFiles.Prepared] {
         let parts = LiveLinkFiles.parts(asset)
         let skippedBefore = skipped
         if parts.isEmpty { failedCount += 1; return [] }
@@ -725,7 +728,7 @@ final class LiveLinkController: ObservableObject {
             let base = directory.appendingPathComponent(UUID().uuidString)
             let url = ext.isEmpty ? base : base.appendingPathExtension(ext)
             do {
-                try await LiveLinkFiles.export(resource: resource, to: url, network: allowCloud)
+                try await LiveLinkFiles.export(resource: resource, to: url, network: false)
                 let key = LiveLinkScope.resourceKey(asset, role: role)
                 let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
                 let size = (attributes[.size] as? NSNumber)?.int64Value ?? -1
@@ -749,7 +752,7 @@ final class LiveLinkController: ObservableObject {
                 throw CancellationError()
             } catch {
                 try? FileManager.default.removeItem(at: url)
-                if !allowCloud, LiveLinkFiles.cloudOnly(error) { skipped += 1 }
+                if LiveLinkFiles.cloudOnly(error) { skipped += 1 }
                 else { failedPart = true }
             }
         }

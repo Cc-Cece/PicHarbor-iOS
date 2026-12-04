@@ -16,6 +16,7 @@ struct LibraryView: View {
     @State private var album = ""
     @State private var detail: AssetSelection?
     @State private var confirm = false
+    @State private var openCloudFetch = false
     var assets: [PHAsset] {
         model.library.filteredAssets(album: album, media: filter, backup: backupFilter, account: model.account, completed: model.completedAssets)
     }
@@ -61,9 +62,19 @@ struct LibraryView: View {
                     }
                 }
                 if selecting {
-                    HStack {
+                    HStack(spacing: 10) {
                         Text(L10n.text("已选择 {0} 项", [String(describing: selected.count)])).font(.subheadline)
                         Spacer()
+                        Button(L10n.text("拉取原图到本地"), systemImage: "icloud.and.arrow.down") {
+                            let picked = model.library.assets.filter { selected.contains($0.localIdentifier) }
+                            let completedIDs = Set(model.library.assets.filter {
+                                model.completedAssets.containsAssetID($0.localIdentifier, account: model.account)
+                            }.map(\.localIdentifier))
+                            CloudOriginalFetcher.shared.enqueueSelected(assets: picked, completedAssetIDs: completedIDs)
+                            selecting = false
+                            selected = []
+                            openCloudFetch = true
+                        }.buttonStyle(.bordered).disabled(selected.isEmpty)
                         Button(L10n.text("备份"), systemImage: "icloud.and.arrow.up") { confirm = true }.buttonStyle(.borderedProminent).disabled(selected.isEmpty || model.account.isEmpty)
                     }.padding().background(.bar)
                 }
@@ -95,6 +106,7 @@ struct LibraryView: View {
             ToolbarItem(placement: .topBarTrailing) { Button(selecting ? L10n.text("完成") : L10n.text("选择")) { selecting.toggle(); if !selecting { selected = [] } } }
             if selecting { ToolbarItem(placement: .bottomBar) { Button(L10n.text("选择当前范围全部")) { selected.formUnion(assets.map(\.localIdentifier)) } } }
         }
+        .navigationDestination(isPresented: $openCloudFetch) { CloudFetchView() }
         .sheet(item: $detail) { item in NavigationStack { AssetDetailView(asset: item.asset) }.environmentObject(model) }
         .confirmationDialog(L10n.text("备份已选项目"), isPresented: $confirm, titleVisibility: .visible) {
             Button(L10n.text("开始备份 {0} 项", [String(describing: selected.count)])) { Task {

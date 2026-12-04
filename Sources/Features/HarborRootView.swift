@@ -100,6 +100,7 @@ struct HarborRootView: View {
 struct BackupDashboard: View {
     @ObservedObject private var language = LanguagePreferences.shared
     @EnvironmentObject private var model: HarborModel
+    @ObservedObject private var localScanner = LocalAvailabilityScanner.shared
     @State private var confirm = false
     var body: some View {
         List {
@@ -113,13 +114,25 @@ struct BackupDashboard: View {
                     HStack {
                         metric(L10n.text("已备份"), model.completedCount)
                         Spacer()
-                        metric(L10n.text("待完成"), model.activeCount)
+                        metric(L10n.text("本地待上传"), model.activeCount)
                         Spacer()
-                        metric(L10n.text("可访问"), model.library.assets.count)
+                        metric(L10n.text("iCloud 待拉取"), localScanner.cloudOnlyCount)
+                    }
+                    if localScanner.cloudOnlyCount > 0 {
+                        NavigationLink { CloudFetchView() } label: {
+                            Label(L10n.text("iCloud 未下载（待拉取）：{0} 项", [String(localScanner.cloudOnlyCount)]), systemImage: "icloud.and.arrow.down")
+                                .font(.footnote)
+                        }
                     }
                     if model.activeCount > 0 { BackupTransferMetrics() }
                     PipelineActivitySummary()
                 }.padding(.vertical, 12)
+            }
+            .onAppear {
+                localScanner.scheduleScan(assets: model.library.assets, revision: model.library.revision)
+            }
+            .onChange(of: model.library.revision) { _, rev in
+                localScanner.scheduleScan(assets: model.library.assets, revision: rev)
             }
             Section {
                 Button { confirm = true } label: { Label(L10n.text("备份当前范围"), systemImage: "arrow.up.circle.fill").font(.headline) }

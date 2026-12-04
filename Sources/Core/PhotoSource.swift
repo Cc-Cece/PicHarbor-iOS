@@ -22,7 +22,7 @@ enum PhotoSource {
         let name = (resource.originalFilename as NSString).lastPathComponent
         let url = staging.appendingPathComponent(UUID().uuidString).appendingPathExtension((name as NSString).pathExtension)
         let options = PHAssetResourceRequestOptions()
-        options.isNetworkAccessAllowed = true
+        options.isNetworkAccessAllowed = false
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: options) { error in

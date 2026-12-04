@@ -913,3 +913,17 @@
 "拉取原图" = "Fetch";
 "未开启「允许从 iCloud 下载」，本次发送将跳过约 {0} 个未下载项。" = "iCloud downloads are off — this send will skip about {0} iCloud-only items.";
 "先拉取 iCloud 原图到本地" = "Fetch iCloud Originals First";
+"指定媒体" = "Selected Media";
+"所选项目均已有本地原图，无需拉取。" = "All selected items already have local originals.";
+"已加入 {0} 项指定媒体到拉取队列。" = "Added {0} selected items to the fetch queue.";
+"选择要拉取的媒体" = "Select Media to Fetch";
+"已选 {0} 项" = "{0} selected";
+"全选未下载" = "Select All Cloud-Only";
+"清空选择" = "Clear Selection";
+"已本地" = "Local";
+"无线传输仅发送本地原图，当前范围将跳过约 {0} 个 iCloud 未下载项。" = "Wireless transfer sends local originals only. About {0} iCloud-only items in this scope will be skipped.";
+"所选 {0} 项在 iCloud 未下载，请先前往「拉取 iCloud 原图到本地」。" = "{0} selected items are still in iCloud. Open \"Fetch iCloud Originals\" first.";
+"本地待上传" = "Local Queued";
+"iCloud 待拉取" = "In iCloud";
+"iCloud 未下载（待拉取）：{0} 项" = "In iCloud (needs fetch): {0}";
+"拉取原图到本地" = "Fetch Originals";

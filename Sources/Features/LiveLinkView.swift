@@ -58,15 +58,14 @@ struct LiveLinkView: View {
                         String(localScanner.localOriginalCount),
                         String(localScanner.cloudOnlyCount)
                     ])).font(.footnote).foregroundStyle(.secondary)
-                    if !link.allowCloud && scopeCloudOnly > 0 {
-                        Text(L10n.text("未开启「允许从 iCloud 下载」，本次发送将跳过约 {0} 个未下载项。", [String(scopeCloudOnly)]))
+                    if scopeCloudOnly > 0 {
+                        Text(L10n.text("无线传输仅发送本地原图，当前范围将跳过约 {0} 个 iCloud 未下载项。", [String(scopeCloudOnly)]))
                             .font(.footnote).foregroundStyle(.orange)
                         NavigationLink { CloudFetchView() } label: {
                             Label(L10n.text("先拉取 iCloud 原图到本地"), systemImage: "icloud.and.arrow.down")
                         }
                     }
                 }
-                Toggle(L10n.text("允许从 iCloud 下载"), isOn: $link.allowCloud).disabled(link.busy)
                 if model.library.status != .authorized && model.library.status != .limited {
                     Button(L10n.text("允许访问相册")) { Task { await model.library.authorize() } }
                 }
@@ -129,7 +128,7 @@ struct LiveLinkView: View {
         let typed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let extras = typed == scannedHost ? altHosts : []
         link.send(host: host, port: port, prefix: fingerprint, code: code, scanned: scanned.isEmpty ? nil : scanned,
-                  assets: model.library.scope(model.settings), allowCloud: link.allowCloud, alts: extras)
+                  assets: model.library.scope(model.settings), alts: extras)
     }
 }
 

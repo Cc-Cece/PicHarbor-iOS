@@ -569,10 +569,19 @@ final class HarborModel: ObservableObject {
             admission.remember(existing, account: targetAccount, origin: origin)
             if offset % QueueScaling.chunkSize == 0 { await Task.yield() }
         }
-        var chunk: [BackupJob] = [], added = 0
+        var chunk: [BackupJob] = [], added = 0, cloudSkipped = 0
         do {
             for (offset, asset) in assets.enumerated() {
                 guard account == targetAccount, !switching, !stopEnqueue, !Task.isCancelled, !storageFailed else { break }
+                let isLocal = await LocalAvailabilityScanner.shared.isLocallyAvailable(asset)
+                if !isLocal {
+                    cloudSkipped += 1
+                    if (offset + 1) % QueueScaling.chunkSize == 0 || offset == assets.count - 1 {
+                        enqueueProcessed = offset + 1
+                        await Task.yield()
+                    }
+                    continue
+                }
                 var job = BackupJob(account: targetAccount, assetID: asset.localIdentifier, assetRevision: PhotoLibrary.stamp(asset), settings: snapshot)
                 job.isLive = asset.mediaSubtypes.contains(.photoLive)
                 job.mediaKind = asset.mediaType == .video ? "video" : "photo"
@@ -595,6 +604,9 @@ final class HarborModel: ObservableObject {
             }
             // A stop/account change keeps only committed chunks, never a partial task.
             if feedback && added > 0 { queueNoticeCount = added; queueNoticeID = UUID(); notice = L10n.text("已加入备份队列。") }
+            else if feedback && cloudSkipped > 0 && !stopEnqueue && !Task.isCancelled {
+                notice = L10n.text("所选 {0} 项在 iCloud 未下载，请先前往「拉取 iCloud 原图到本地」。", [String(cloudSkipped)])
+            }
             else if feedback && !stopEnqueue && !Task.isCancelled { notice = L10n.text("这些项目已有备份任务或已经完成，请到活动中查看或重试。") }
         } catch { fatalStorage(error) }
         await pump()

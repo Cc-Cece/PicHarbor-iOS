@@ -93,7 +93,7 @@ final class ResourceFileWriter: @unchecked Sendable {
     static func write(resource: PHAssetResource, url: URL, control: ExportControl?) async throws {
         if let code = control?.failure { throw HarborError(code) }
         let writer = try ResourceFileWriter(url: url, control: control)
-        let options = PHAssetResourceRequestOptions(); options.isNetworkAccessAllowed = true
+        let options = PHAssetResourceRequestOptions(); options.isNetworkAccessAllowed = false
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let observer = UUID()
             let complete: (Error?) -> Void = { error in

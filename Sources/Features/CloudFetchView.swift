@@ -6,6 +6,7 @@ struct CloudFetchView: View {
     @EnvironmentObject private var model: HarborModel
     @ObservedObject private var scanner = LocalAvailabilityScanner.shared
     @ObservedObject private var fetcher = CloudOriginalFetcher.shared
+    @State private var showPicker = false
 
     var body: some View {
         Form {
@@ -43,6 +44,19 @@ struct CloudFetchView: View {
                     DatePicker(L10n.text("结束日期"), selection: $fetcher.toDate, displayedComponents: .date).disabled(fetcher.running)
                 }
 
+                if fetcher.scope == .selectedMedia {
+                    Button {
+                        showPicker = true
+                    } label: {
+                        HStack {
+                            Label(L10n.text("选择要拉取的媒体"), systemImage: "photo.on.rectangle.angled")
+                            Spacer()
+                            Text(L10n.text("已选 {0} 项", [String(fetcher.selectedAssetIDs.count)]))
+                                .foregroundStyle(.secondary)
+                        }
+                    }.disabled(fetcher.running)
+                }
+
                 Toggle(L10n.text("优先拉取未备份项"), isOn: $fetcher.prioritizeUnbackedUp).disabled(fetcher.running)
                 Toggle(L10n.text("仅在 Wi-Fi 下拉取"), isOn: $fetcher.wifiOnly)
                 Toggle(L10n.text("仅在充电时拉取"), isOn: $fetcher.chargingOnly)
@@ -68,7 +82,9 @@ struct CloudFetchView: View {
                     } else {
                         Button { prepareAndStart() } label: {
                             Label(L10n.text("开始拉取 iCloud 原图到本地"), systemImage: "icloud.and.arrow.down.fill").font(.headline)
-                        }.disabled(scanner.cloudOnlyCount == 0 && fetcher.totalCount == 0)
+                        }.disabled(fetcher.scope == .selectedMedia
+                                   ? (fetcher.selectedAssetIDs.isEmpty && fetcher.totalCount == 0)
+                                   : (scanner.cloudOnlyCount == 0 && fetcher.totalCount == 0))
                     }
                     if fetcher.failedCount > 0 {
                         Button(L10n.text("重试失败项（{0}）", [String(fetcher.failedCount)])) { fetcher.retryFailed() }
@@ -88,6 +104,12 @@ struct CloudFetchView: View {
             fetcher.refreshDeviceConditions()
             scanner.scheduleScan(assets: model.library.assets, revision: model.library.revision)
         }
+        .sheet(isPresented: $showPicker) {
+            NavigationStack {
+                CloudFetchMediaPickerView()
+            }
+            .environmentObject(model)
+        }
     }
 
     private func prepareAndStart() {
@@ -102,6 +124,139 @@ struct CloudFetchView: View {
         fetcher.buildQueue(from: model.library.assets, albumAssetIDs: albumIDs, completedAssetIDs: completedIDs)
         if fetcher.remainingCount > 0 {
             fetcher.start()
+        }
+    }
+}
+
+private struct CloudFetchMediaPickerView: View {
+    @EnvironmentObject private var model: HarborModel
+    @ObservedObject private var fetcher = CloudOriginalFetcher.shared
+    @ObservedObject private var scanner = LocalAvailabilityScanner.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: Set<String> = []
+
+    private let columns = [GridItem(.adaptive(minimum: 96), spacing: 4)]
+
+    private var cloudOnlyIDs: [String] {
+        model.library.assets
+            .filter { scanner.isLocalCached($0) != true }
+            .map(\.localIdentifier)
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: columns, spacing: 4) {
+                ForEach(model.library.assets, id: \.localIdentifier) { asset in
+                    let isLocal = scanner.isLocalCached(asset) == true
+                    let isPicked = draft.contains(asset.localIdentifier)
+                    CloudFetchPickerCell(
+                        asset: asset,
+                        manager: model.library.images,
+                        isLocal: isLocal,
+                        isPicked: isPicked
+                    ) {
+                        guard !isLocal else { return }
+                        if isPicked { draft.remove(asset.localIdentifier) }
+                        else { draft.insert(asset.localIdentifier) }
+                    }
+                }
+            }
+            .padding(4)
+        }
+        .navigationTitle(L10n.text("选择要拉取的媒体"))
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            draft = fetcher.selectedAssetIDs
+            scanner.scheduleScan(assets: model.library.assets, revision: model.library.revision)
+        }
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button(L10n.text("取消")) { dismiss() }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button(L10n.text("完成")) {
+                    fetcher.selectedAssetIDs = draft
+                    dismiss()
+                }
+            }
+            ToolbarItemGroup(placement: .bottomBar) {
+                Button(L10n.text("全选未下载")) {
+                    draft = Set(cloudOnlyIDs)
+                }
+                Spacer()
+                Text(L10n.text("已选 {0} 项", [String(draft.count)]))
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button(L10n.text("清空选择")) {
+                    draft.removeAll()
+                }.disabled(draft.isEmpty)
+            }
+        }
+    }
+}
+
+private struct CloudFetchPickerCell: View {
+    let asset: PHAsset
+    let manager: PHCachingImageManager
+    let isLocal: Bool
+    let isPicked: Bool
+    let onTap: () -> Void
+    @State private var image: UIImage?
+
+    var body: some View {
+        Button(action: onTap) {
+            ZStack {
+                Group {
+                    if let image {
+                        Image(uiImage: image).resizable().scaledToFill()
+                    } else {
+                        Color(uiColor: .secondarySystemBackground)
+                    }
+                }
+                .frame(minHeight: 96, maxHeight: 112)
+                .clipped()
+                .opacity(isLocal ? 0.45 : 1.0)
+
+                VStack {
+                    HStack {
+                        if isLocal {
+                            Text(L10n.text("已本地"))
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        } else {
+                            Image(systemName: "icloud.and.arrow.down")
+                                .font(.caption2)
+                                .foregroundStyle(.white)
+                                .padding(4)
+                                .background(.black.opacity(0.45), in: Circle())
+                        }
+                        Spacer()
+                        if !isLocal {
+                            Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(isPicked ? .blue : .white)
+                                .shadow(radius: 2)
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(4)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .disabled(isLocal)
+        .task(id: asset.localIdentifier) {
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .opportunistic
+            options.resizeMode = .fast
+            options.isNetworkAccessAllowed = false
+            manager.requestImage(for: asset, targetSize: CGSize(width: 200, height: 200), contentMode: .aspectFill, options: options) { value, _ in
+                if let value {
+                    DispatchQueue.main.async { self.image = value }
+                }
+            }
         }
     }
 }

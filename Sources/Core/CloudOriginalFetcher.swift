@@ -9,6 +9,7 @@ enum CloudFetchScope: String, CaseIterable, Identifiable, Codable {
     case unbackedUpOnly
     case album
     case dateRange
+    case selectedMedia
 
     var id: String { rawValue }
     var title: String {
@@ -17,6 +18,7 @@ enum CloudFetchScope: String, CaseIterable, Identifiable, Codable {
         case .unbackedUpOnly: return L10n.text("仅未备份项")
         case .album: return L10n.text("指定相册")
         case .dateRange: return L10n.text("日期范围")
+        case .selectedMedia: return L10n.text("指定媒体")
         }
     }
 }
@@ -42,6 +44,7 @@ final class CloudOriginalFetcher: ObservableObject {
 
     @Published var scope: CloudFetchScope = .unbackedUpOnly
     @Published var selectedAlbumID: String = ""
+    @Published var selectedAssetIDs: Set<String> = []
     @Published var fromDate: Date = Calendar.current.date(byAdding: .month, value: -6, to: Date()) ?? Date()
     @Published var toDate: Date = Date()
     @Published var wifiOnly: Bool = true
@@ -120,6 +123,8 @@ final class CloudOriginalFetcher: ObservableObject {
                 guard let d = asset.creationDate ?? asset.modificationDate else { return false }
                 let end = Calendar.current.date(byAdding: .day, value: 1, to: toDate) ?? toDate
                 return d >= Calendar.current.startOfDay(for: fromDate) && d < end
+            case .selectedMedia:
+                return selectedAssetIDs.contains(asset.localIdentifier)
             }
         }
 
@@ -141,6 +146,33 @@ final class CloudOriginalFetcher: ObservableObject {
         queue = items
         statusMessage = items.isEmpty ? L10n.text("当前范围内没有待拉取的 iCloud 原图。") : L10n.text("已准备 {0} 项待拉取。", [String(items.count)])
         persistQueue()
+    }
+
+    /// Switches to `.selectedMedia` scope and enqueues the cloud-only subset of user-picked assets.
+    @discardableResult
+    func enqueueSelected(assets: [PHAsset], completedAssetIDs: Set<String>) -> Int {
+        let scanner = LocalAvailabilityScanner.shared
+        let cloudOnly = assets.filter { scanner.isLocalCached($0) != true }
+        scope = .selectedMedia
+        selectedAssetIDs = Set(cloudOnly.map(\.localIdentifier))
+        var existingIDs = Set(queue.map(\.localIdentifier))
+        var added = 0
+        for asset in cloudOnly where !existingIDs.contains(asset.localIdentifier) {
+            existingIDs.insert(asset.localIdentifier)
+            queue.append(CloudFetchQueueItem(
+                localIdentifier: asset.localIdentifier,
+                stamp: LocalAvailabilityScanner.stamp(for: asset),
+                state: .queued,
+                priorityUnbacked: !completedAssetIDs.contains(asset.localIdentifier),
+                createdAt: (asset.creationDate ?? asset.modificationDate)?.timeIntervalSince1970 ?? 0
+            ))
+            added += 1
+        }
+        statusMessage = cloudOnly.isEmpty
+            ? L10n.text("所选项目均已有本地原图，无需拉取。")
+            : L10n.text("已加入 {0} 项指定媒体到拉取队列。", [String(added > 0 ? added : cloudOnly.count)])
+        persistQueue()
+        return added
     }
 
     func start() {
@@ -190,6 +222,9 @@ final class CloudOriginalFetcher: ObservableObject {
             self.persistQueue()
             self.running = false
             self.currentItemName = ""
+            if self.doneCount > 0 {
+                Task { await HarborModel.shared.automaticScan() }
+            }
             if !self.paused && self.remainingCount == 0 {
                 self.statusMessage = L10n.text("拉取完成：成功 {0}，失败 {1}。", [String(self.doneCount), String(self.failedCount)])
             }
