@@ -159,7 +159,7 @@ final class CloudOriginalFetcher: ObservableObject {
             var nextIdx = 0
 
             await withTaskGroup(of: (Int, CloudFetchItemState, PHAsset?).self) { group in
-                let scheduleNext: () -> Void = {
+                func scheduleNext(_ group: inout TaskGroup<(Int, CloudFetchItemState, PHAsset?)>) {
                     while active < maxWorkers && nextIdx < self.queue.count && !Task.isCancelled && !self.paused {
                         let idx = nextIdx
                         nextIdx += 1
@@ -179,7 +179,7 @@ final class CloudOriginalFetcher: ObservableObject {
                     }
                 }
 
-                scheduleNext()
+                scheduleNext(&group)
                 for await (idx, state, asset) in group {
                     active = max(0, active - 1)
                     if idx < self.queue.count {
@@ -192,7 +192,7 @@ final class CloudOriginalFetcher: ObservableObject {
                         self.persistQueue()
                     }
                     if !Task.isCancelled && !self.paused {
-                        scheduleNext()
+                        scheduleNext(&group)
                     }
                 }
             }

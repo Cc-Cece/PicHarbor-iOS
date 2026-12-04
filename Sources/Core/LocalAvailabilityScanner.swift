@@ -107,7 +107,7 @@ final class LocalAvailabilityScanner: ObservableObject {
             var dirtySinceFlush = 0
 
             await withTaskGroup(of: (String, String, Bool)?.self) { group in
-                let enqueueNext: () -> Void = {
+                func enqueueNext(_ group: inout TaskGroup<(String, String, Bool)?>) {
                     guard nextIndex < pending.count, !Task.isCancelled else { return }
                     let item = pending[nextIndex]
                     nextIndex += 1
@@ -116,7 +116,7 @@ final class LocalAvailabilityScanner: ObservableObject {
                         return (item.id, item.stamp, available)
                     }
                 }
-                for _ in 0..<min(concurrency, pending.count) { enqueueNext() }
+                for _ in 0..<min(concurrency, pending.count) { enqueueNext(&group) }
                 for await result in group {
                     if Task.isCancelled { break }
                     if let (id, stamp, available) = result {
@@ -130,7 +130,7 @@ final class LocalAvailabilityScanner: ObservableObject {
                             await Task.yield()
                         }
                     }
-                    enqueueNext()
+                    enqueueNext(&group)
                 }
             }
             if !Task.isCancelled {
