@@ -93,6 +93,14 @@
       "sha256": "283f7343bad5e795307c59db7dd2d92a529545278e776ca8978bd098897ea47f"
     },
     {
+      "path": "gpmc/account_profile.py",
+      "sha256": "4b029d1832d8f1e5e1f36523f65e27973224757b038dfc3f8d9c2f392178f689"
+    },
+    {
+      "path": "gpmc/album_registry.py",
+      "sha256": "7f85159fc22e148bb53a66e55922095af77e0318b7fb74e5cdbf45e319628dd2"
+    },
+    {
       "path": "gpmc/api.py",
       "sha256": "104070e5185c7a75a0d01a7d2a47e15c8ef01982ce87158410dd9262a531bd8a"
     },
@@ -106,7 +114,7 @@
     },
     {
       "path": "gpmc/client.py",
-      "sha256": "0046b0a05f0d429bb7c51333d01a328589c832da5d73c321ac32c164ebdbe358"
+      "sha256": "525375cc130e7e4ea6f02e0244dc7f0aeb2c0a290a8662e4172e54dcdcab77e3"
     },
     {
       "path": "gpmc/db.py",
@@ -146,7 +154,11 @@
     },
     {
       "path": "gpmc/live.py",
-      "sha256": "df24d5fe414542222532dccc9ca7279ef2dd31ab8d3b287e4e5f01e70569b99b"
+      "sha256": "ca380c457d98b7f15657b1813aab6f66006b37e1e236fd91e8de1722f8a3e952"
+    },
+    {
+      "path": "gpmc/live_plan.py",
+      "sha256": "aea766a5692219cb06a60101bded7eef9b3af6a85408e4928e2f7f202980c874"
     },
     {
       "path": "gpmc/media_access.py",
@@ -182,7 +194,7 @@
     },
     {
       "path": "gpmc/protocol.py",
-      "sha256": "11cb3e07fdf9ea7fe0bb5115806e43497fe818a4df900b4a4f1cfc3740879b14"
+      "sha256": "ec1647c4d24d1db6412bdbbf6f3d7d5fbdad63bfada9ab71c39d58a8e11d14b1"
     },
     {
       "path": "gpmc/proxy_selection.py",

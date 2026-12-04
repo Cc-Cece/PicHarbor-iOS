@@ -70,15 +70,17 @@ static PyObject *PyInit_harbor_native(void) { return PyModule_Create(&module); }
 }
 + (NSString *)call:(NSString *)action payload:(NSString *)payload event:(void (^)(NSString *))event {
     if (!dispatchFunction) return @"{\"ok\":false,\"error\":\"RUNTIME_UNAVAILABLE\"}";
-    PyGILState_STATE state = PyGILState_Ensure();
-    if (event) [NSThread currentThread].threadDictionary[progressKey] = [event copy];
-    PyObject *result = PyObject_CallFunction(dispatchFunction, "ss", action.UTF8String, payload.UTF8String);
-    const char *utf8 = result ? PyUnicode_AsUTF8(result) : NULL;
-    NSString *text = utf8 ? [NSString stringWithUTF8String:utf8] : @"{\"ok\":false,\"error\":\"ENGINE_ERROR\"}";
-    Py_XDECREF(result);
-    PyErr_Clear();
-    [[NSThread currentThread].threadDictionary removeObjectForKey:progressKey];
-    PyGILState_Release(state);
-    return text;
+    @autoreleasepool {
+        PyGILState_STATE state = PyGILState_Ensure();
+        if (event) [NSThread currentThread].threadDictionary[progressKey] = [event copy];
+        PyObject *result = PyObject_CallFunction(dispatchFunction, "ss", action.UTF8String, payload.UTF8String);
+        const char *utf8 = result ? PyUnicode_AsUTF8(result) : NULL;
+        NSString *text = utf8 ? [NSString stringWithUTF8String:utf8] : @"{\"ok\":false,\"error\":\"ENGINE_ERROR\"}";
+        Py_XDECREF(result);
+        PyErr_Clear();
+        [[NSThread currentThread].threadDictionary removeObjectForKey:progressKey];
+        PyGILState_Release(state);
+        return text;
+    }
 }
 @end

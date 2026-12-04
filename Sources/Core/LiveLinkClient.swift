@@ -179,8 +179,72 @@ enum LiveLinkStore {
     }
 }
 
-/// Foreground TLS sessions. Each call uses a new URLSession so each request is a new connection.
+/// Foreground TLS sessions. Reuses one pinned URLSession per paired host/fingerprint for Keep-Alive.
 final class LiveLinkHTTP: @unchecked Sendable {
+    private let poolLock = NSLock()
+    private var pooledKey: String?
+    private var pooledSession: URLSession?
+    private var pooledExchange: LiveLinkExchange?
+
+    private func pinnedSession(host: String, port: Int, pin: LiveLinkPin, timeout: TimeInterval) -> (session: URLSession, exchange: LiveLinkExchange, reusable: Bool) {
+        if case .full(let fp) = pin {
+            let key = "\(host):\(port):\(fp.lowercased())"
+            let hit: (URLSession, LiveLinkExchange)? = poolLock.withLock {
+                if pooledKey == key, let s = pooledSession, let e = pooledExchange, !e.rejected {
+                    return (s, e)
+                }
+                return nil
+            }
+            if let hit { return (hit.0, hit.1, true) }
+            let exchange = LiveLinkExchange(pin: pin)
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = max(timeout, 180)
+            configuration.timeoutIntervalForResource = max(timeout, 180) + 60
+            configuration.waitsForConnectivity = false
+            configuration.httpShouldSetCookies = false
+            configuration.httpCookieStorage = nil
+            configuration.urlCache = nil
+            configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            configuration.httpMaximumConnectionsPerHost = 2
+            configuration.allowsConstrainedNetworkAccess = true
+            configuration.allowsExpensiveNetworkAccess = true
+            let session = URLSession(configuration: configuration, delegate: exchange, delegateQueue: nil)
+            let old: URLSession? = poolLock.withLock {
+                let prev = pooledSession
+                pooledKey = key
+                pooledSession = session
+                pooledExchange = exchange
+                return prev
+            }
+            old?.finishTasksAndInvalidate()
+            return (session, exchange, true)
+        }
+        let exchange = LiveLinkExchange(pin: pin)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout + 30
+        configuration.waitsForConnectivity = false
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        configuration.httpMaximumConnectionsPerHost = 1
+        configuration.allowsConstrainedNetworkAccess = true
+        configuration.allowsExpensiveNetworkAccess = true
+        return (URLSession(configuration: configuration, delegate: exchange, delegateQueue: nil), exchange, false)
+    }
+
+    private func dropPooledSession(_ session: URLSession) {
+        let removed: URLSession? = poolLock.withLock {
+            guard pooledSession === session else { return nil }
+            let prev = pooledSession
+            pooledKey = nil
+            pooledSession = nil
+            pooledExchange = nil
+            return prev
+        }
+        removed?.finishTasksAndInvalidate()
+    }
     func establish(_ target: LiveLinkTarget, identity: LiveLinkIdentity, deviceName: String) async throws -> LiveLinkConnection {
         let hosts = [target.host] + target.alts.filter { $0 != target.host && LiveLinkCheck.isIPv4($0) }
         var last: Error = LiveLinkFailure.network
@@ -374,28 +438,20 @@ final class LiveLinkHTTP: @unchecked Sendable {
         request.httpMethod = method
         request.timeoutInterval = timeout
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        request.setValue("close", forHTTPHeaderField: "Connection")
+        let (session, exchange, reusable) = pinnedSession(host: host, port: port, pin: pin, timeout: timeout)
+        if !reusable {
+            request.setValue("close", forHTTPHeaderField: "Connection")
+        }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         if let token, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         for (key, value) in extra { request.setValue(value, forHTTPHeaderField: key) }
         if let body { request.setValue(String(body.count), forHTTPHeaderField: "Content-Length") }
-        let exchange = LiveLinkExchange(pin: pin)
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = timeout
-        configuration.timeoutIntervalForResource = timeout + 30
-        configuration.waitsForConnectivity = false
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieStorage = nil
-        configuration.urlCache = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        configuration.httpMaximumConnectionsPerHost = 1
-        configuration.allowsConstrainedNetworkAccess = true
-        configuration.allowsExpensiveNetworkAccess = true
-        let session = URLSession(configuration: configuration, delegate: exchange, delegateQueue: nil)
         defer {
-            exchange.release()
-            session.finishTasksAndInvalidate()
+            if !reusable {
+                exchange.release()
+                session.finishTasksAndInvalidate()
+            }
         }
         do {
             let (data, response) = try await withTaskCancellationHandler {
@@ -423,6 +479,7 @@ final class LiveLinkHTTP: @unchecked Sendable {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            if reusable { dropPooledSession(session) }
             if exchange.rejected { throw LiveLinkFailure.pin }
             if error is CancellationError { throw CancellationError() }
             if let urlError = error as? URLError, urlError.code == .cancelled { throw CancellationError() }

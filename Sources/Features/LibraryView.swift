@@ -8,6 +8,7 @@ private struct AssetSelection: Identifiable { var asset: PHAsset; var id: String
 struct LibraryView: View {
     @ObservedObject private var language = LanguagePreferences.shared
     @EnvironmentObject private var model: HarborModel
+    @ObservedObject private var localScanner = LocalAvailabilityScanner.shared
     @State private var selecting = false
     @State private var selected = Set<String>()
     @State private var filter = "all"
@@ -36,6 +37,21 @@ struct LibraryView: View {
                     ForEach(LibraryBackupFilter.allCases) { value in Text(value.title).tag(value) }
                 }.pickerStyle(.segmented).padding(.horizontal).accessibilityIdentifier("library.backupFilter")
                 Text(L10n.text("备份状态以当前账号的记录为准。")).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.vertical, 6)
+                if localScanner.totalCount > 0 {
+                    HStack(spacing: 8) {
+                        Text(L10n.text("图库 {0} · 本地原图 {1} · iCloud 未下载 {2}", [
+                            String(localScanner.totalCount),
+                            String(localScanner.localOriginalCount),
+                            String(localScanner.cloudOnlyCount)
+                        ])).font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        if localScanner.cloudOnlyCount > 0 {
+                            NavigationLink { CloudFetchView() } label: {
+                                Text(L10n.text("拉取原图")).font(.caption.bold())
+                            }
+                        }
+                    }.padding(.horizontal).padding(.bottom, 6)
+                }
                 if assets.isEmpty { ContentUnavailableView(L10n.text("没有可显示的项目"), systemImage: "photo", description: Text(L10n.text("调整筛选条件或相册访问权限。"))) }
                 else {
                     PhotoGrid(assets: assets, revisionKey: "\(model.library.revision):\(album):\(filter):\(backupFilter.rawValue):\(model.account):\(backupFilter == .all ? 0 : model.completedAssets.revision)", manager: model.library.images, selecting: selecting, selected: selected, states: model.assetStates, account: model.account) { asset in
@@ -66,6 +82,12 @@ struct LibraryView: View {
         }
         .navigationTitle(L10n.text("照片"))
         .navigationBarTitleDisplayMode(.large)
+        .onAppear {
+            localScanner.scheduleScan(assets: model.library.assets, revision: model.library.revision)
+        }
+        .onChange(of: model.library.revision) { _, rev in
+            localScanner.scheduleScan(assets: model.library.assets, revision: rev)
+        }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Menu { Picker(L10n.text("媒体类型"), selection: $filter) { Text(L10n.text("全部")).tag("all"); Text(L10n.text("照片")).tag("photo"); Text(L10n.text("视频")).tag("video"); Text("Live Photo").tag("live") } } label: { Image(systemName: "line.3.horizontal.decrease.circle") }.accessibilityLabel(L10n.text("筛选照片"))
@@ -189,6 +211,7 @@ private final class PhotoCell: UICollectionViewCell {
 struct AssetDetailView: View {
     @ObservedObject private var language = LanguagePreferences.shared
     @EnvironmentObject private var model: HarborModel
+    @ObservedObject private var localScanner = LocalAvailabilityScanner.shared
     @Environment(\.dismiss) private var dismiss
     let asset: PHAsset
     @State private var image: UIImage?

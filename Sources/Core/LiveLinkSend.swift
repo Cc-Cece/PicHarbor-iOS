@@ -27,9 +27,12 @@ private struct LiveLinkHashEntry: Codable {
     var size: Int64
 }
 
-private final class LiveLinkHashCache {
+private final class LiveLinkHashCache: @unchecked Sendable {
+    private let lock = NSLock()
     private var values: [String: LiveLinkHashEntry] = [:]
+    private var dirtyCount = 0
     private let url: URL
+    private let flushInterval = 50
     init() {
         let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PicHarbor/LiveLink", isDirectory: true)
@@ -39,13 +42,40 @@ private final class LiveLinkHashCache {
             values = decoded
         }
     }
+    func entry(key: String) -> LiveLinkHashEntry? {
+        lock.withLock {
+            guard let item = values[key], item.size > 0, LiveLinkCheck.isHex(item.sha256, count: 64) else { return nil }
+            return item
+        }
+    }
     func hash(key: String, size: Int64) -> String? {
-        guard let entry = values[key], entry.size == size, LiveLinkCheck.isHex(entry.sha256, count: 64) else { return nil }
-        return entry.sha256
+        lock.withLock {
+            guard let entry = values[key], entry.size == size, LiveLinkCheck.isHex(entry.sha256, count: 64) else { return nil }
+            return entry.sha256
+        }
     }
     func store(key: String, sha256: String, size: Int64) {
-        values[key] = LiveLinkHashEntry(sha256: sha256, size: size)
-        if let data = try? JSONEncoder().encode(values) { try? data.write(to: url, options: .atomic) }
+        let snapshot: [String: LiveLinkHashEntry]? = lock.withLock {
+            values[key] = LiveLinkHashEntry(sha256: sha256, size: size)
+            dirtyCount += 1
+            if dirtyCount >= flushInterval {
+                dirtyCount = 0
+                return values
+            }
+            return nil
+        }
+        if let snapshot { write(snapshot) }
+    }
+    func flush() {
+        let snapshot: [String: LiveLinkHashEntry]? = lock.withLock {
+            guard dirtyCount > 0 else { return nil }
+            dirtyCount = 0
+            return values
+        }
+        if let snapshot { write(snapshot) }
+    }
+    private func write(_ snapshot: [String: LiveLinkHashEntry]) {
+        if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: url, options: .atomic) }
     }
 }
 
@@ -163,9 +193,13 @@ enum LiveLinkFiles {
         var size: Int64 = 0
         while true {
             try Task.checkCancellation()
-            guard let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty else { break }
-            hasher.update(data: data)
-            size += Int64(data.count)
+            let chunkCount: Int = try autoreleasepool {
+                guard let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty else { return 0 }
+                hasher.update(data: data)
+                return data.count
+            }
+            if chunkCount == 0 { break }
+            size += Int64(chunkCount)
         }
         guard size > 0 else { throw LiveLinkFailure.file }
         return (hasher.finalize().map { String(format: "%02x", $0) }.joined(), size)
@@ -472,7 +506,8 @@ final class LiveLinkController: ObservableObject {
     }
 
     private var catalogRevision: Int64 = -1
-    private var catalogAt = Date.distantPast
+    private var catalogLibraryRevision = -1
+    private var catalogInFlight = false
     private var catalogAuthorization = PHAuthorizationStatus.notDetermined
     private func checkIn(_ link: LiveLinkConnection) async throws {
         LiveLinkIdentityFile.prepare()
@@ -491,41 +526,48 @@ final class LiveLinkController: ObservableObject {
             conflictShown = true
             message = L10n.text("这台手机的身份和电脑上的记录不一致。请确认是不是连错了设备。")
         }
-        if !busy, let request = try? await http.catalogRequest(connection: link), (request.revision != catalogRevision || Date().timeIntervalSince(catalogAt) > 15 || catalogAuthorization != PHPhotoLibrary.authorizationStatus(for: .readWrite)) {
+        let currentAuth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        let currentLibRev = HarborModel.shared.library.revision
+        if !busy, !catalogInFlight, let request = try? await http.catalogRequest(connection: link),
+           (request.revision != catalogRevision || catalogAuthorization != currentAuth || catalogLibraryRevision != currentLibRev) {
+            catalogInFlight = true
+            defer { catalogInFlight = false }
             do {
                 let criteria = try LiveLinkScope.parse(request.scope)
-                let groups = LiveLinkScope.groups()
-                let all = await Self.assets(matching: "all")
-                let known = LiveLinkScope.knownSizes(all)
-                let selected = try await Self.sharedMatching(all, criteria: criteria, groups: groups, known: known)
-                // Shared-core scope check for the computer-requested
-                // scope, judged on a real asset (the core needs an
-                // asset to apply album/date/type rules). A core scope
-                // rejection (`INVALID_SCOPE`) reports the scope as
-                // unsupported (caught below); per-asset admission is
-                // the local select above, whose semantics the core
-                // mirrors. `requires_confirmation` is honored by the
-                // offer/accept gate — no transfer ever starts without
-                // receiver confirmation.
-                if let first = selected.first {
-                    var albumIDsByAsset: [String: [String]] = [:]
-                    for group in groups { for id in group.ids { albumIDsByAsset[id, default: []].append(group.album.id) } }
-                    let assetDict = LiveLinkScope.assetDictionary(for: first, albumIDs: albumIDsByAsset[first.localIdentifier] ?? [], size: known[first.localIdentifier])
-                    let scopeCheck = await HarborModel.shared.coreAdapter.livelinkScope(scope: criteria.scopeDictionary, asset: assetDict)
+                let computed = await Task.detached(priority: .utility) { () -> (groups: [(album: LiveLinkAlbum, ids: Set<String>)], all: [PHAsset], known: [String: Int64], selected: [PHAsset], unknownDate: Int) in
+                    let options = PHFetchOptions()
+                    options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+                    options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+                    var all: [PHAsset] = []
+                    autoreleasepool {
+                        PHAsset.fetchAssets(with: options).enumerateObjects { asset, _, _ in all.append(asset) }
+                    }
+                    let groups = LiveLinkScope.groups()
+                    let known = LiveLinkScope.knownSizes(all)
+                    let selected = criteria.select(all, groups: groups, known: known)
+                    var withoutDates = criteria; withoutDates.dateEnabled = false
+                    let withoutDateAssets = criteria.dateEnabled ? withoutDates.select(all, groups: groups, known: known) : []
+                    let unknownDate = withoutDateAssets.filter { $0.creationDate == nil && $0.modificationDate == nil }.count
+                    return (groups, all, known, selected, unknownDate)
+                }.value
+                // Validate scope once against harbor_core (not N times per asset).
+                if let first = computed.selected.first ?? computed.all.first {
+                    let albumIDs = computed.groups.filter { $0.ids.contains(first.localIdentifier) }.map(\.album.id)
+                    let assetDict = LiveLinkScope.assetDictionary(for: first, albumIDs: albumIDs, size: computed.known[first.localIdentifier])
+                    var scopeDict = criteria.scopeDictionary
+                    if criteria.mode == "default" { scopeDict["default_albums"] = computed.groups.filter { $0.album.isDefault }.map { $0.album.id } }
+                    let scopeCheck = await HarborModel.shared.coreAdapter.livelinkScope(scope: scopeDict, asset: assetDict)
                     if scopeCheck?.scopeValid != true { throw LiveLinkFailure.rejected }
                 }
-                let albums = groups.map { group -> LiveLinkAlbum in
-                    var value = group.album; value.bytes = group.ids.compactMap { known[$0] }.reduce(0, +); return value
+                let albums = computed.groups.map { group -> LiveLinkAlbum in
+                    var value = group.album; value.bytes = group.ids.compactMap { computed.known[$0] }.reduce(0, +); return value
                 }
-                var withoutDates = criteria; withoutDates.dateEnabled = false
-                let withoutDateAssets = criteria.dateEnabled ? (try await Self.sharedMatching(all, criteria: withoutDates, groups: groups, known: known)) : []
-                let unknownDate = withoutDateAssets.filter { $0.creationDate == nil && $0.modificationDate == nil }.count
                 let report = LiveLinkCatalogReport(revision: request.revision, timeZone: TimeZone.current.identifier,
-                    albums: albums, count: selected.count, bytes: selected.compactMap { known[$0.localIdentifier] }.reduce(0, +), unknownSize: selected.filter { known[$0.localIdentifier] == nil }.count, unknownDate: unknownDate)
+                    albums: albums, count: computed.selected.count, bytes: computed.selected.compactMap { computed.known[$0.localIdentifier] }.reduce(0, +), unknownSize: computed.selected.filter { computed.known[$0.localIdentifier] == nil }.count, unknownDate: computed.unknownDate)
                 try await http.reportCatalog(connection: link, report: report)
                 catalogRevision = request.revision
-                catalogAt = Date()
-                catalogAuthorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+                catalogLibraryRevision = currentLibRev
+                catalogAuthorization = currentAuth
             } catch {
                 let report = LiveLinkCatalogReport(revision: request.revision, timeZone: TimeZone.current.identifier,
                     albums: [], count: 0, bytes: 0, unknownSize: 0, unknownDate: 0, error: L10n.text("不支持此备份范围，请更新 PicHarbor。"))
@@ -555,43 +597,88 @@ final class LiveLinkController: ObservableObject {
     }
 
     static func assets(matching scope: String) async -> [PHAsset] {
-        let fetched = await Task.detached(priority: .userInitiated) { () -> [PHAsset] in
+        guard let criteria = try? LiveLinkScope.parse(scope) else { return [] }
+        let prepared = await Task.detached(priority: .userInitiated) { () -> (fetched: [PHAsset], groups: [(album: LiveLinkAlbum, ids: Set<String>)], known: [String: Int64]) in
             let options = PHFetchOptions()
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             options.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
             var values: [PHAsset] = []
-            PHAsset.fetchAssets(with: options).enumerateObjects { asset, _, _ in values.append(asset) }
-            return values
+            autoreleasepool {
+                PHAsset.fetchAssets(with: options).enumerateObjects { asset, _, _ in values.append(asset) }
+            }
+            let groups = LiveLinkScope.groups()
+            let known = LiveLinkScope.knownSizes(values)
+            return (values, groups, known)
         }.value
-        guard let criteria = try? LiveLinkScope.parse(scope) else { return [] }
-        return (try? await sharedMatching(fetched, criteria: criteria, groups: LiveLinkScope.groups(), known: LiveLinkScope.knownSizes(fetched))) ?? []
+        return (try? await sharedMatching(prepared.fetched, criteria: criteria, groups: prepared.groups, known: prepared.known)) ?? []
     }
 
     private static func sharedMatching(_ assets: [PHAsset], criteria: LiveLinkScope, groups: [(album: LiveLinkAlbum, ids: Set<String>)], known: [String: Int64]) async throws -> [PHAsset] {
         let adapter = HarborModel.shared.coreAdapter
         guard adapter.available else { throw LiveLinkFailure.rejected }
-        var scope = criteria.scopeDictionary
-        if criteria.mode == "default" { scope["default_albums"] = groups.filter { $0.album.isDefault }.map { $0.album.id } }
-        var memberships: [String: [String]] = [:]
-        for group in groups { for id in group.ids { memberships[id, default: []].append(group.album.id) } }
-        var result: [PHAsset] = []
-        for asset in assets {
-            let value = LiveLinkScope.assetDictionary(for: asset, albumIDs: memberships[asset.localIdentifier] ?? [], size: known[asset.localIdentifier])
+        if let sample = assets.first {
+            var scope = criteria.scopeDictionary
+            if criteria.mode == "default" { scope["default_albums"] = groups.filter { $0.album.isDefault }.map { $0.album.id } }
+            let albumIDs = groups.filter { $0.ids.contains(sample.localIdentifier) }.map(\.album.id)
+            let value = LiveLinkScope.assetDictionary(for: sample, albumIDs: albumIDs, size: known[sample.localIdentifier])
             guard let decision = await adapter.livelinkScope(scope: scope, asset: value), decision.scopeValid else { throw LiveLinkFailure.rejected }
-            if decision.inScope { result.append(asset) }
-            if result.count % QueueScaling.chunkSize == 0 { await Task.yield() }
         }
-        return result
+        return criteria.select(assets, groups: groups, known: known)
     }
 
     private func transfer(_ link: LiveLinkConnection, assets: [PHAsset], allowCloud: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PicHarborLiveLink-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        defer {
+            cache.flush()
+            try? FileManager.default.removeItem(at: directory)
+        }
         let model = LiveLinkDevice.model()
         let total = assets.count
+
+        // Batch manifest pre-check for assets whose hashes are already cached locally:
+        // skip exporting/reading files the PC already holds.
+        var alreadyOnPc = Set<String>()
+        var batchAssets: [(localId: String, items: [LiveLinkManifestItem])] = []
+        let flushManifestBatch = { () async throws in
+            guard !batchAssets.isEmpty else { return }
+            let flat = batchAssets.flatMap(\.items)
+            if let response = try? await self.http.manifest(connection: link, model: model, items: flat) {
+                for entry in batchAssets where entry.items.allSatisfy({ response.have.contains($0.id) }) {
+                    alreadyOnPc.insert(entry.localId)
+                }
+            }
+            batchAssets.removeAll(keepingCapacity: true)
+        }
+        status = L10n.text("正在核对电脑已有文件…")
+        for asset in assets {
+            try Task.checkCancellation()
+            let roles = LiveLinkScope.expectedRoles(asset)
+            var items: [LiveLinkManifestItem] = []
+            let created = max(Int64(0), Int64(asset.creationDate?.timeIntervalSince1970 ?? 0))
+            for role in roles {
+                let key = LiveLinkScope.resourceKey(asset, role: role)
+                guard let cached = cache.entry(key: key) else { items.removeAll(); break }
+                let fallbackName = role == "video" ? "clip.mov" : "photo.heic"
+                items.append(LiveLinkManifestItem(
+                    id: LiveLinkCrypto.itemID(localIdentifier: asset.localIdentifier, role: role),
+                    name: fallbackName, size: cached.size, created: created,
+                    sha256: cached.sha256, pairId: LiveLinkCrypto.pairID(asset.localIdentifier), role: role))
+            }
+            if !items.isEmpty {
+                batchAssets.append((asset.localIdentifier, items))
+                if batchAssets.count >= 100 { try await flushManifestBatch() }
+            }
+        }
+        try await flushManifestBatch()
+
         for (index, asset) in assets.enumerated() {
             try Task.checkCancellation()
+            if alreadyOnPc.contains(asset.localIdentifier) {
+                hadCount += 1
+                fraction = Double(index + 1) / Double(max(total, 1))
+                continue
+            }
             status = L10n.text("正在准备并核对文件…")
             fraction = Double(index) / Double(max(total, 1))
             let prepared = try await prepare(asset, directory: directory, allowCloud: allowCloud)

@@ -97,17 +97,39 @@ enum LibraryBackupFilter: String, CaseIterable, Identifiable {
 struct CompletedAssetIndex {
     private struct Version: Hashable { let assetID: String; let revision: String }
     private var versions = Set<Version>()
+    private var stableVersions = Set<Version>()
+    private var assetIDs = Set<String>()
     private(set) var account = ""
     private(set) var revision = 0
-    mutating func reset(account: String) { self.account = account; versions.removeAll(keepingCapacity: true); revision += 1 }
+    private static func stableRevision(_ rev: String) -> String {
+        // PhotoLibrary.stamp format is "<modTimestamp>:<width>:<height>:<duration>:<subtypes>".
+        // Strip leading modificationDate so pure iCloud metadata refreshes don't re-enqueue completed assets.
+        guard let idx = rev.firstIndex(of: ":") else { return rev }
+        return String(rev[rev.index(after: idx)...])
+    }
+    mutating func reset(account: String) {
+        self.account = account
+        versions.removeAll(keepingCapacity: true)
+        stableVersions.removeAll(keepingCapacity: true)
+        assetIDs.removeAll(keepingCapacity: true)
+        revision += 1
+    }
     mutating func include(_ jobs: [BackupJob], account: String) {
         if self.account != account { reset(account: account) }
         for job in jobs where !account.isEmpty && job.account == account && job.state == .completed {
-            if versions.insert(Version(assetID: job.assetID, revision: job.assetRevision)).inserted { revision += 1 }
+            let insertedExact = versions.insert(Version(assetID: job.assetID, revision: job.assetRevision)).inserted
+            let insertedStable = stableVersions.insert(Version(assetID: job.assetID, revision: Self.stableRevision(job.assetRevision))).inserted
+            let insertedID = assetIDs.insert(job.assetID).inserted
+            if insertedExact || insertedStable || insertedID { revision += 1 }
         }
     }
     func contains(assetID: String, revision: String, account: String) -> Bool {
-        !account.isEmpty && account == self.account && versions.contains(Version(assetID: assetID, revision: revision))
+        guard !account.isEmpty && account == self.account else { return false }
+        return versions.contains(Version(assetID: assetID, revision: revision))
+            || stableVersions.contains(Version(assetID: assetID, revision: Self.stableRevision(revision)))
+    }
+    func containsAssetID(_ assetID: String, account: String) -> Bool {
+        !account.isEmpty && account == self.account && assetIDs.contains(assetID)
     }
 }
 struct MediaResource: Codable, Identifiable, Equatable {
@@ -242,7 +264,10 @@ struct BackupJob: Codable, Identifiable {
         attempts = max(0, attempts - 1)
         confirmationRetries = (confirmationRetries ?? 0) + 1
         state = hasConfirmedPairs ? .paired : .confirming
-        retryAt = now.addingTimeInterval(min(30, pow(2, Double(min(confirmationRetries!, 4) - 1)) * 5))
+        // Minute-level backoff ladder matching Google Photos background motion indexing (30s -> 1m -> 2m -> 5m -> 10m).
+        let ladder: [TimeInterval] = [30, 60, 120, 300, 600]
+        let delay = ladder[min(max(0, confirmationRetries! - 1), ladder.count - 1)]
+        retryAt = now.addingTimeInterval(delay)
     }
     // Rebinding is allowed only before any exported or remotely submitted resource exists.
     var canRefreshSource: Bool {

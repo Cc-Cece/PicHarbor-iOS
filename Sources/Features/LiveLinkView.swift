@@ -7,6 +7,7 @@ struct LiveLinkView: View {
     @ObservedObject private var language = LanguagePreferences.shared
     @EnvironmentObject private var model: HarborModel
     @ObservedObject private var link = LiveLinkController.shared
+    @ObservedObject private var localScanner = LocalAvailabilityScanner.shared
     @State private var scan = false
     @State private var host = ""
     @State private var port = ""
@@ -50,6 +51,21 @@ struct LiveLinkView: View {
                 Text(L10n.text("将发送当前照片范围，不需要 Google 账号。"))
                     .font(.footnote).foregroundStyle(.secondary)
                 Text(L10n.text("当前范围 {0} 项", [String(scopeCount)]))
+                if localScanner.totalCount > 0 {
+                    let scopeCloudOnly = localScanner.cloudOnlyCount(in: model.library.scope(model.settings))
+                    Text(L10n.text("图库 {0} · 本地原图 {1} · iCloud 未下载 {2}", [
+                        String(localScanner.totalCount),
+                        String(localScanner.localOriginalCount),
+                        String(localScanner.cloudOnlyCount)
+                    ])).font(.footnote).foregroundStyle(.secondary)
+                    if !link.allowCloud && scopeCloudOnly > 0 {
+                        Text(L10n.text("未开启「允许从 iCloud 下载」，本次发送将跳过约 {0} 个未下载项。", [String(scopeCloudOnly)]))
+                            .font(.footnote).foregroundStyle(.orange)
+                        NavigationLink { CloudFetchView() } label: {
+                            Label(L10n.text("先拉取 iCloud 原图到本地"), systemImage: "icloud.and.arrow.down")
+                        }
+                    }
+                }
                 Toggle(L10n.text("允许从 iCloud 下载"), isOn: $link.allowCloud).disabled(link.busy)
                 if model.library.status != .authorized && model.library.status != .limited {
                     Button(L10n.text("允许访问相册")) { Task { await model.library.authorize() } }

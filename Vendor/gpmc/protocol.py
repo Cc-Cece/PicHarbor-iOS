@@ -5,6 +5,7 @@ Capability means executable test support, not completed device acceptance.
 """
 import base64
 import re
+import threading
 import time
 from urllib.parse import quote
 from .deadline import check as check_budget
@@ -13,15 +14,47 @@ from blackboxprotobuf import decode_message
 from gpmc.db_update_parser import parse_db_update, _parse_media_item, _get_nested
 
 
+class LibrarySnapshotCache:
+    """Thread-safe shared cloud library snapshot across pooled Protocol instances."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.snapshot = {}
+        self.snapshot_at = 0.0
+        self.sync_token = ""
+
+
 class Protocol:
     actions = {"prepare_upload", "commit_resource", "confirm_resource", "sync_cloud",
-               "check_cleanup", "create_album", "add_to_album", "pair_apple", "confirm_pair", "prepare_pair_component", "commit_pair_photo", "motion_status"}
+               "check_cleanup", "create_album", "add_to_album", "pair_apple", "confirm_pair", "prepare_pair_component", "commit_pair_photo", "motion_status", "ensure_album", "account_profile", "plan_live"}
 
-    def __init__(self, service):
+    def __init__(self, service, snapshot_cache=None):
         self.service = service
-        self.snapshot = {}
-        self.snapshot_at = 0
-        self.sync_token = ""
+        self._cache = snapshot_cache if snapshot_cache is not None else LibrarySnapshotCache()
+
+    @property
+    def snapshot(self):
+        return self._cache.snapshot
+
+    @snapshot.setter
+    def snapshot(self, value):
+        self._cache.snapshot = value
+
+    @property
+    def snapshot_at(self):
+        return self._cache.snapshot_at
+
+    @snapshot_at.setter
+    def snapshot_at(self, value):
+        self._cache.snapshot_at = value
+
+    @property
+    def sync_token(self):
+        return self._cache.sync_token
+
+    @sync_token.setter
+    def sync_token(self, value):
+        self._cache.sync_token = value
 
     @property
     def api(self):
@@ -43,6 +76,31 @@ class Protocol:
 
     def dispatch(self, action, value):
         from .exceptions import ProtocolError as Failure
+        if action == "plan_live":
+            from pathlib import Path
+            from .live_plan import plan_live, inspect_resource
+            values = dict(value)
+            resources = []
+            supplied = value.get("resources")
+            if not isinstance(supplied, list) or any(not isinstance(r, dict) for r in supplied):
+                raise Failure("INVALID_LIVE_PLAN")
+            for resource in supplied:
+                source = dict(resource)
+                if "path" in source:
+                    path = Path(source.pop("path")).resolve()
+                    if not path.is_relative_to(Path(self.service.staging).resolve()):
+                        raise Failure("INVALID_LIVE_PLAN")
+                    source.update(inspect_resource(path, source.get("video", False)))
+                resources.append(source)
+            values["resources"] = resources
+            return plan_live(values)
+        if action == "ensure_album":
+            from pathlib import Path
+            from .album_registry import ensure_album
+            return ensure_album(self.api, Path(self.service.staging).parent / "album-registry.sqlite3", value.get("account"), value.get("local_id"), value.get("title"), value.get("keys"), value.get("remote_key", ""))
+        if action == "account_profile":
+            from .account_profile import account_profile
+            return account_profile(self.api, value.get("account", ""))
         if action in ("pair_apple", "confirm_pair"):
             if not isinstance(value.get("photo"), dict) or not isinstance(value.get("video"), dict):
                 raise Failure("INVALID_PAIR_RESOURCES")
@@ -95,7 +153,6 @@ class Protocol:
                 model={"original": "Pixel XL", "quota": "Pixel 8", "saver": "Pixel 2"}[quality], upload_timestamp=modified_at)
             if not isinstance(key, str) or not key:
                 raise Failure("COMMIT_UNCONFIRMED")
-            self.snapshot_at = 0
             return {"remote_key": key}
         if action == "confirm_resource":
             key = self.api.find_remote_media_by_hash(self.digest(value))
@@ -115,7 +172,9 @@ class Protocol:
             keys = value.get("keys", [])
             if not isinstance(keys, list) or not keys or not all(isinstance(key, str) and key for key in keys):
                 raise Failure("INVALID_REMOTE_KEYS")
-            if not (self.snapshot_at > 0 and 0 <= time.monotonic() - self.snapshot_at < 15):
+            age = time.monotonic() - self.snapshot_at if self.snapshot_at > 0 else 999999
+            missing = any(self.snapshot.get(key) is None for key in keys)
+            if not (self.snapshot_at > 0 and 0 <= age < 90 and (not missing or age < 15)):
                 self.synchronize()
             checks = []
             for key in keys:
@@ -163,57 +222,59 @@ class Protocol:
 
     def synchronize(self):
         from .exceptions import ProtocolError as Failure
-        # Publish the snapshot only after every page/cycle has completed successfully.
-        values = dict(self.snapshot) if self.sync_token else {}
-        token, ready = self.sync_token, bool(self.sync_token)
-        # A failed refresh invalidates evidence and the token. The next attempt
-        # starts a full sync; never publish a partially applied delta.
-        self.snapshot, self.snapshot_at, self.sync_token = {}, 0, ""
-        for _ in range(10):
-            check_budget()
-            page_token = token  # Pagination belongs to the input sync context.
-            response = self.api.get_library_state(token if ready else "")
-            more = _get_nested(response, "1", "7") == 2
-            seen = set()
-            while True:
+        # Serialize snapshot refresh across pooled Protocol instances sharing a cache.
+        # Keep existing snapshot/sync_token intact on transient network errors so a
+        # single timeout never forces a full-library re-sync.
+        with self._cache.lock:
+            values = dict(self.snapshot) if self.sync_token else {}
+            token, ready = self.sync_token, bool(self.sync_token)
+            for _ in range(10):
                 check_budget()
-                new_token, resume, _, deleted = parse_db_update(response)
-                token = new_token or token
-                raw_items = _get_nested(response, "1", "2") or []
-                if isinstance(raw_items, dict):
-                    raw_items = [raw_items]
-                for raw in raw_items:
-                    try:
-                        item = _parse_media_item(raw)
-                        details = raw.get("2", {})
-                        marker = details.get("16")
-                        trash = _get_nested(details, "16", "3")
-                        empty = (isinstance(marker, (bytes, str)) and not marker) or (isinstance(marker, dict) and "3" not in marker)
-                        values[item.media_key] = {"size": details.get("10"), "status": item.upload_status,
-                            "motion": item.is_micro_video,
-                            # Upstream treats an omitted optional trash marker as not trashed.
-                            # Keep cleanup's stronger explicit-marker evidence separate.
-                            "motion_trash": 0 if marker is None or empty else (trash if type(trash) is int else None),
-                            "original": item.is_original_quality if _get_nested(details, "35", "3") is not None else None,
-                            "trash": 0 if trash is None and empty else trash}
-                    except (TypeError, ValueError, KeyError, RuntimeError):
-                        continue
-                for key in deleted:
-                    values.pop(key, None)
-                if not resume:
-                    break
-                if resume in seen:
-                    raise Failure("SYNC_CYCLE")
-                seen.add(resume)
-                response = self.api.get_library_page(resume, page_token) if ready else self.api.get_library_page_init(resume)
-            if not token:
-                raise Failure("SYNC_TOKEN_MISSING")
-            if not more:
-                self.snapshot, self.snapshot_at = values, time.monotonic()
-                self.sync_token = token
-                return
-            ready = True
-        raise Failure("SYNC_INCOMPLETE")
+                page_token = token  # Pagination belongs to the input sync context.
+                response = self.api.get_library_state(token if ready else "")
+                more = _get_nested(response, "1", "7") == 2
+                seen = set()
+                while True:
+                    check_budget()
+                    new_token, resume, _, deleted = parse_db_update(response)
+                    token = new_token or token
+                    raw_items = _get_nested(response, "1", "2") or []
+                    if isinstance(raw_items, dict):
+                        raw_items = [raw_items]
+                    for raw in raw_items:
+                        try:
+                            item = _parse_media_item(raw)
+                            details = raw.get("2", {})
+                            marker = details.get("16")
+                            trash = _get_nested(details, "16", "3")
+                            empty = (isinstance(marker, (bytes, str)) and not marker) or (isinstance(marker, dict) and "3" not in marker)
+                            values[item.media_key] = {"size": details.get("10"), "status": item.upload_status,
+                                "motion": item.is_micro_video,
+                                # Upstream treats an omitted optional trash marker as not trashed.
+                                # Keep cleanup's stronger explicit-marker evidence separate.
+                                "motion_trash": 0 if marker is None or empty else (trash if type(trash) is int else None),
+                                "original": item.is_original_quality if _get_nested(details, "35", "3") is not None else None,
+                                "trash": 0 if trash is None and empty else trash}
+                        except (TypeError, ValueError, KeyError, RuntimeError):
+                            continue
+                    for key in deleted:
+                        values.pop(key, None)
+                    if not resume:
+                        break
+                    if resume in seen:
+                        self.snapshot, self.snapshot_at, self.sync_token = {}, 0, ""
+                        raise Failure("SYNC_CYCLE")
+                    seen.add(resume)
+                    response = self.api.get_library_page(resume, page_token) if ready else self.api.get_library_page_init(resume)
+                if not token:
+                    self.snapshot, self.snapshot_at, self.sync_token = {}, 0, ""
+                    raise Failure("SYNC_TOKEN_MISSING")
+                if not more:
+                    self.snapshot, self.snapshot_at = values, time.monotonic()
+                    self.sync_token = token
+                    return
+                ready = True
+            raise Failure("SYNC_INCOMPLETE")
 
     @staticmethod
     def allowed_url(url):

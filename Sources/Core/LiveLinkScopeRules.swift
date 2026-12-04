@@ -32,17 +32,30 @@ struct LiveLinkScope: Codable {
         }
         return value
     }
-    static var formatter: DateFormatter {
+    private static let formatterLock = NSLock()
+    private static let cachedFormatter: DateFormatter = {
         let value = DateFormatter(); value.calendar = Calendar(identifier: .gregorian)
         value.locale = Locale(identifier: "en_US_POSIX"); value.timeZone = .current
         value.dateFormat = "yyyy-MM-dd"; value.isLenient = false
         return value
+    }()
+    static func formatDate(_ date: Date) -> String {
+        formatterLock.withLock {
+            cachedFormatter.timeZone = .current
+            return cachedFormatter.string(from: date)
+        }
+    }
+    static func parseDate(_ text: String) -> Date? {
+        formatterLock.withLock {
+            cachedFormatter.timeZone = .current
+            return cachedFormatter.date(from: text)
+        }
     }
     func includesDate(_ value: Date?) -> Bool {
         if !dateEnabled { return true }
         guard let value else { return false }
-        if let from, let start = Self.formatter.date(from: from), value < start { return false }
-        if let to, let date = Self.formatter.date(from: to), let end = Calendar.current.date(byAdding: .day, value: 1, to: date), value >= end { return false }
+        if let from, let start = Self.parseDate(from), value < start { return false }
+        if let to, let date = Self.parseDate(to), let end = Calendar.current.date(byAdding: .day, value: 1, to: date), value >= end { return false }
         return true
     }
 
@@ -81,7 +94,7 @@ struct LiveLinkScope: Codable {
             "albums": albumIDs,
         ]
         if let created = asset.creationDate ?? asset.modificationDate {
-            value["created_at"] = Self.formatter.string(from: created)
+            value["created_at"] = Self.formatDate(created)
         }
         if asset.mediaType == .video { value["duration_seconds"] = asset.duration }
         if let size { value["size"] = size }

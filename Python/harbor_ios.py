@@ -74,6 +74,7 @@ class Service:
         self.api_factory, self.notify = api_factory, notify
         self.last_event = ("", 0.0)
         self.api, self.account = None, ""
+        self.snapshot_caches = {}
         self.db = sqlite3.connect(self.home / "observations.sqlite", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("""CREATE TABLE IF NOT EXISTS records (
@@ -101,13 +102,14 @@ class Service:
                 if action in ("connect", "logout"):
                     self.identity_generation += 1
                     self.protocol_pool.clear()
+                    self.snapshot_caches.clear()
                 return result
             finally:
                 self.changing_identity = False
                 self.identity_condition.notify_all()
 
     def protocol_dispatch(self, action, value):
-        from harbor_protocol import Protocol
+        from harbor_protocol import Protocol, LibrarySnapshotCache
         with self.identity_condition:
             while self.changing_identity:
                 check_budget(); self.identity_condition.wait(timeout=.5)
@@ -124,8 +126,13 @@ class Service:
                 self.api.auth_response_cache = dict(request_api.auth_response_cache)
             generation = self.identity_generation
             identity = (generation, self.account, request_api.proxy)
+            cache_key = (generation, self.account)
+            shared_cache = self.snapshot_caches.get(cache_key)
+            if shared_cache is None:
+                shared_cache = LibrarySnapshotCache()
+                self.snapshot_caches[cache_key] = shared_cache
             pool = self.protocol_pool.get(identity, [])
-            context = pool.pop() if pool else Protocol(SimpleNamespace(api=request_api, staging=self.staging))
+            context = pool.pop() if pool else Protocol(SimpleNamespace(api=request_api, staging=self.staging), snapshot_cache=shared_cache)
             if not pool:
                 self.protocol_pool.pop(identity, None)
             context.service.api = request_api

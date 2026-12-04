@@ -126,6 +126,8 @@ struct BackupDashboard: View {
                     .disabled(model.account.isEmpty || !model.initialized || model.enqueueing || model.recoveryRequired)
                 NavigationLink { LiveLinkView() } label: { Label(L10n.text("传到这台电脑"), systemImage: "desktopcomputer") }
                     .accessibilityIdentifier("link.open")
+                NavigationLink { CloudFetchView() } label: { Label(L10n.text("拉取 iCloud 原图到本地"), systemImage: "icloud.and.arrow.down") }
+                    .accessibilityIdentifier("cloudFetch.open")
                 NavigationLink { BackupScopeView() } label: { Label(L10n.text("备份范围"), systemImage: "rectangle.stack") }
                 NavigationLink { BackupPreferencesView() } label: { Label(L10n.text("备份偏好"), systemImage: "slider.horizontal.3") }
             }

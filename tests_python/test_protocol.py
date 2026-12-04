@@ -60,20 +60,21 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(p.snapshot["live"]["motion"])
         self.assertEqual(p.sync_token, "second")
 
-    def test_failed_delta_discards_partial_evidence_and_next_refresh_is_full(self):
+    def test_failed_delta_preserves_sync_token_and_avoids_full_resync(self):
         p = self.service.protocol
         p.snapshot = {"old": {"motion": True}}
+        p.snapshot_at = 100
         p.sync_token = "old-token"
         self.service.api.get_library_state = lambda _: {"1": {"1": "page", "6": "partial"}}
-        self.service.api.get_library_page = MagicMock(side_effect=RuntimeError("invalid token"))
+        self.service.api.get_library_page = MagicMock(side_effect=RuntimeError("transient timeout"))
         with self.assertRaises(RuntimeError):
             p.synchronize()
-        self.assertEqual(p.snapshot, {})
-        self.assertEqual(p.sync_token, "")
-        self.assertEqual(p.snapshot_at, 0)
+        self.assertEqual(p.snapshot, {"old": {"motion": True}})
+        self.assertEqual(p.sync_token, "old-token")
+        self.assertEqual(p.snapshot_at, 100)
         self.service.api.get_library_state = MagicMock(return_value={"1": {"6": "fresh"}})
         p.synchronize()
-        self.service.api.get_library_state.assert_called_once_with("")
+        self.service.api.get_library_state.assert_called_once_with("old-token")
 
     def test_delta_pagination_applies_deletions_without_publishing_stale_items(self):
         p = self.service.protocol
@@ -87,14 +88,14 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(set(p.snapshot), {"keep", "added"})
         self.assertEqual(p.sync_token, "final")
 
-    def test_confirmation_cache_is_shared_and_expires_after_fifteen_seconds(self):
+    def test_confirmation_cache_is_shared_and_expires_after_ninety_seconds(self):
         p = self.service.protocol
         p.snapshot = {"live": {"motion": True, "status": 100, "trash": 0}}
         p.snapshot_at = 100
-        with patch("harbor_protocol.time.monotonic", return_value=114), patch.object(p, "synchronize") as sync:
+        with patch("harbor_protocol.time.monotonic", return_value=189), patch.object(p, "synchronize") as sync:
             self.assertTrue(self.service.dispatch("motion_status", {"account": self.service.account, "keys": ["live", "live"]})["recognized"])
             sync.assert_not_called()
-        with patch("harbor_protocol.time.monotonic", return_value=115), patch.object(p, "synchronize") as sync:
+        with patch("harbor_protocol.time.monotonic", return_value=190), patch.object(p, "synchronize") as sync:
             self.service.dispatch("motion_status", {"account": self.service.account, "keys": ["live"]})
             sync.assert_called_once()
 
@@ -213,15 +214,16 @@ class ProtocolTests(unittest.TestCase):
             self.assertFalse(Protocol.allowed_url(url), url)
         self.assertTrue(Protocol.allowed_url("https://lh3.googleusercontent.com/a?secret"))
 
-    def test_failed_cloud_refresh_invalidates_old_snapshot(self):
+    def test_failed_cloud_refresh_preserves_old_snapshot(self):
         protocol = self.service.protocol
         protocol.snapshot = {"old": {}}
-        protocol.snapshot_at = time.monotonic()
+        ts = time.monotonic()
+        protocol.snapshot_at = ts
         self.service.api.get_library_state = lambda _: (_ for _ in ()).throw(RuntimeError("fail"))
         with self.assertRaises(RuntimeError):
             protocol.synchronize()
-        self.assertEqual(protocol.snapshot_at, 0)
-        self.assertEqual(protocol.snapshot, {})
+        self.assertEqual(protocol.snapshot_at, ts)
+        self.assertEqual(protocol.snapshot, {"old": {}})
 
     def test_versioned_envelope_and_sanitized_error(self):
         with patch.object(harbor_ios, "_service", self.service):
@@ -277,13 +279,14 @@ class ProtocolTests(unittest.TestCase):
             self.assertFalse(result["recognized"])
             self.assertEqual(result["reason"], "REMOTE_MOTION_" + reason)
 
-    def test_commit_invalidates_cached_cloud_snapshot(self):
+    def test_commit_preserves_cached_cloud_snapshot(self):
         path = self.service.staging / "response.bin"
         path.write_bytes(encode_message({"1": 7}, {"1": {"type": "int"}}))
         self.service.api.commit_upload = lambda *a, **k: "submitted"
-        self.service.protocol.snapshot_at = time.monotonic()
+        ts = time.monotonic()
+        self.service.protocol.snapshot_at = ts
         self.service.dispatch("commit_resource", {**self.value, "response_path": str(path), "name": "motion.heic"})
-        self.assertEqual(self.service.protocol.snapshot_at, 0)
+        self.assertEqual(self.service.protocol.snapshot_at, ts)
 
     def test_cyclic_pagination_never_publishes_partial_snapshot(self):
         response = {"1": {"1": "repeat", "6": "token"}}

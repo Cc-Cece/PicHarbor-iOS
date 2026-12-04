@@ -9,6 +9,13 @@ final class MobileDiagnostics: @unchecked Sendable {
     private let limit = 64 * 1024 * 1024
     private let retention: TimeInterval = 14 * 86400
     private let formatter = ISO8601DateFormatter()
+    private let bufferLock = NSLock()
+    private var pendingLines: [Data] = []
+    private var flushScheduled = false
+    private var lastPruneAt: Date = .distantPast
+    private let flushThreshold = 20
+    private let maxBufferedLines = 500
+    private let pruneInterval: TimeInterval = 60
     private init() {
         directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("PicHarbor/diagnostics", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -17,34 +24,69 @@ final class MobileDiagnostics: @unchecked Sendable {
         try? excluded.setResourceValues(values)
     }
     func record(_ event: String, task: String = "", fields: [String: Any] = [:]) {
-        queue.async { [self] in
-            let now = Date()
-            let allowed = Set(["state", "error_code", "resource_count", "bytes", "stage", "foreground", "revision"])
-            var safe: [String: Any] = [:]
-            for (key, value) in fields where allowed.contains(key) {
-                if let text = value as? String {
-                    // Values are identifiers, never arbitrary exception messages or URLs.
-                    if text.count <= 80 && text.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }) { safe[key] = text }
-                } else if let number = value as? NSNumber { safe[key] = number }
-            }
-            let item: [String: Any] = ["schema_version": 1, "timestamp": formatter.string(from: now), "session": session,
-                "event": String(event.prefix(80)), "task": task, "attrs": safe]
-            do {
-                prune(now)
-                let files = logs()
-                let last = files.last
-                let size = last.flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize } ?? 0
-                let lastTime = last.flatMap { Double($0.lastPathComponent.split(separator: "-").first ?? "") }.map { $0 / 1000 } ?? 0
-                let sameDay = Int(lastTime / 86400) == Int(now.timeIntervalSince1970 / 86400)
-                let target = last != nil && sameDay && size < 512 * 1024 ? last! : directory.appendingPathComponent("\(Int64(now.timeIntervalSince1970 * 1000))-\(UUID().uuidString).jsonl")
-                if !FileManager.default.fileExists(atPath: target.path) { FileManager.default.createFile(atPath: target.path, contents: nil) }
-                let handle = try FileHandle(forWritingTo: target); defer { try? handle.close() }
-                try handle.seekToEnd()
-                var data = try JSONSerialization.data(withJSONObject: item, options: [.sortedKeys]); data.append(10)
-                try handle.write(contentsOf: data)
-                prune(now)
-            } catch { /* Diagnostic failure cannot change backup state. */ }
+        let now = Date()
+        let allowed = Set(["state", "error_code", "resource_count", "bytes", "stage", "foreground", "revision"])
+        var safe: [String: Any] = [:]
+        for (key, value) in fields where allowed.contains(key) {
+            if let text = value as? String {
+                // Values are identifiers, never arbitrary exception messages or URLs.
+                if text.count <= 80 && text.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }) { safe[key] = text }
+            } else if let number = value as? NSNumber { safe[key] = number }
         }
+        let item: [String: Any] = ["schema_version": 1, "timestamp": formatter.string(from: now), "session": session,
+            "event": String(event.prefix(80)), "task": task, "attrs": safe]
+        guard var data = try? JSONSerialization.data(withJSONObject: item, options: [.sortedKeys]) else { return }
+        data.append(10)
+        var shouldFlushNow = false
+        var shouldSchedule = false
+        bufferLock.withLock {
+            if pendingLines.count >= maxBufferedLines {
+                pendingLines.removeFirst(pendingLines.count - maxBufferedLines + 1)
+            }
+            pendingLines.append(data)
+            if pendingLines.count >= flushThreshold {
+                shouldFlushNow = true
+                flushScheduled = false
+            } else if !flushScheduled {
+                flushScheduled = true
+                shouldSchedule = true
+            }
+        }
+        if shouldFlushNow {
+            queue.async { [self] in self.flushPending() }
+        } else if shouldSchedule {
+            queue.asyncAfter(deadline: .now() + 2.0) { [self] in self.flushPending() }
+        }
+    }
+    private func flushPending() {
+        let batch: [Data] = bufferLock.withLock {
+            flushScheduled = false
+            if pendingLines.isEmpty { return [] }
+            let items = pendingLines
+            pendingLines.removeAll(keepingCapacity: true)
+            return items
+        }
+        guard !batch.isEmpty else { return }
+        let now = Date()
+        do {
+            if now.timeIntervalSince(lastPruneAt) >= pruneInterval {
+                prune(now)
+                lastPruneAt = now
+            }
+            let files = logs()
+            let last = files.last
+            let size = last.flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize } ?? 0
+            let lastTime = last.flatMap { Double($0.lastPathComponent.split(separator: "-").first ?? "") }.map { $0 / 1000 } ?? 0
+            let sameDay = Int(lastTime / 86400) == Int(now.timeIntervalSince1970 / 86400)
+            let target = last != nil && sameDay && size < 512 * 1024 ? last! : directory.appendingPathComponent("\(Int64(now.timeIntervalSince1970 * 1000))-\(UUID().uuidString).jsonl")
+            if !FileManager.default.fileExists(atPath: target.path) { FileManager.default.createFile(atPath: target.path, contents: nil) }
+            let handle = try FileHandle(forWritingTo: target); defer { try? handle.close() }
+            try handle.seekToEnd()
+            var combined = Data()
+            combined.reserveCapacity(batch.reduce(0) { $0 + $1.count })
+            for line in batch { combined.append(line) }
+            try handle.write(contentsOf: combined)
+        } catch { /* Diagnostic failure cannot change backup state. */ }
     }
     private func logs() -> [URL] {
         ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])) ?? [])

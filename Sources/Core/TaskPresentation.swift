@@ -18,7 +18,8 @@ enum ActivityTaskOrder {
     static func priority(_ job: BackupJob, now: Date) -> Int {
         switch job.state {
         case .preparing, .transferring, .committing: return 0
-        case .confirming, .paired: return (job.retryAt ?? .distantPast) <= now ? 0 : 2
+        case .paired: return 2
+        case .confirming: return (job.confirmationRetries ?? 0) > 0 || (job.retryAt ?? .distantPast) > now ? 2 : 0
         case .queued, .waiting: return (job.retryAt ?? .distantPast) <= now ? 1 : 2
         case .paused, .failed, .attention: return 3
         case .completed: return 4

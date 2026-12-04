@@ -162,5 +162,4 @@ class LiveProtocol:
         primary_receipt = self.receipt(photo) if route == "joint" else video_receipt
         key = commit_pair(self.api, route, quality, name, created, modified,
                           photo_hash, video_hash, primary_receipt, video_receipt)
-        self.protocol.snapshot_at = 0
         return {"remote_key": key, "route": route}

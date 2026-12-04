@@ -571,7 +571,7 @@ class Client:
 
         if skip_existing_filenames:
             self.logger.info("Synchronizing local media cache from Google Photos...")
-            self.update_cache(show_progress=show_progress)
+            self.update_cache(show_progress=show_progress, progress_callback=progress_callback)
 
         path_hash_pairs = self._handle_target_input(
             target,
@@ -1032,7 +1032,22 @@ class Client:
             self.api.add_media_to_album(album_media_key=album_media_key, media_keys=batch)
             progress.update(task, advance=len(batch))
 
-    def update_cache(self, show_progress: bool = True, max_sync_cycles: int = 10):
+    def _emit_cache_progress(self, progress_callback, progress, task_id):
+        if progress_callback is None:
+            return
+        try:
+            task = progress.tasks[int(task_id)]
+            progress_callback({
+                "event": "progress",
+                "phase": "syncing_cache",
+                "pages": int(task.fields.get("pages", 0)),
+                "updated": int(task.fields.get("updated", 0)),
+                "deleted": int(task.fields.get("deleted", 0)),
+            })
+        except Exception:
+            pass
+
+    def update_cache(self, show_progress: bool = True, max_sync_cycles: int = 10, progress_callback=None):
         """
         Incrementally update local library cache.
 
@@ -1044,6 +1059,7 @@ class Client:
             show_progress: Whether to display progress in console.
             max_sync_cycles: Maximum sync cycles for delta sync (prevents infinite loops).
                             Based on Google Photos app's sync cycle detection logic.
+            progress_callback: Optional callback invoked per synced page.
         """
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         progress = Progress(
@@ -1068,13 +1084,13 @@ class Client:
 
             if not init_state:
                 self.logger.info("Cache Initiation")
-                self._cache_init(progress, task_id)
+                self._cache_init(progress, task_id, progress_callback=progress_callback)
                 with Storage(self.db_path) as storage:
                     storage.set_init_state(1)
             self.logger.info("Cache Update")
-            self._cache_update(progress, task_id, max_sync_cycles)
+            self._cache_update(progress, task_id, max_sync_cycles, progress_callback=progress_callback)
 
-    def _cache_update(self, progress, task_id, max_sync_cycles: int = 10):
+    def _cache_update(self, progress, task_id, max_sync_cycles: int = 10, progress_callback=None):
         """
         Perform delta sync to update the cache with changes since last sync.
 
@@ -1113,10 +1129,11 @@ class Client:
                 updated=task.fields["updated"] + len(remote_media),
                 deleted=task.fields["deleted"] + len(media_keys_to_delete),
             )
+            self._emit_cache_progress(progress_callback, progress, task_id)
 
             # Process remaining pages for this sync cycle
             if next_resume_token:
-                self._process_pages(progress, task_id, sync_token, next_resume_token)
+                self._process_pages(progress, task_id, sync_token, next_resume_token, progress_callback=progress_callback)
 
             # Check if we need another sync cycle
             # Google Photos app triggers next sync when server indicates more data
@@ -1149,7 +1166,7 @@ class Client:
         except (KeyError, TypeError):
             return False
 
-    def _cache_init(self, progress, task_id):
+    def _cache_init(self, progress, task_id, progress_callback=None):
         """
         Perform initial sync to populate the cache with the full library.
 
@@ -1168,7 +1185,7 @@ class Client:
         # Resume incomplete initial sync if there's a pending resume token
         if resume_token:
             self.logger.info("Resuming incomplete initial sync")
-            self._process_pages_init(progress, task_id, resume_token)
+            self._process_pages_init(progress, task_id, resume_token, progress_callback=progress_callback)
 
         response = self.api.get_library_state(sync_token)
         sync_token, resume_token, remote_media, _ = parse_db_update(response)
@@ -1183,13 +1200,14 @@ class Client:
             updated=task.fields["updated"] + len(remote_media),
             pages=task.fields["pages"] + 1,
         )
+        self._emit_cache_progress(progress_callback, progress, task_id)
 
         self.logger.debug(f"Initial sync first page: {len(remote_media)} items")
 
         if resume_token:
-            self._process_pages_init(progress, task_id, resume_token)
+            self._process_pages_init(progress, task_id, resume_token, progress_callback=progress_callback)
 
-    def _process_pages_init(self, progress: Progress, task_id: TaskID, resume_token: str):
+    def _process_pages_init(self, progress: Progress, task_id: TaskID, resume_token: str, progress_callback=None):
         """
         Process paginated results during initial sync.
 
@@ -1222,13 +1240,14 @@ class Client:
                 deleted=task.fields["deleted"] + len(media_keys_to_delete),
                 pages=task.fields["pages"] + 1,
             )
+            self._emit_cache_progress(progress_callback, progress, task_id)
 
             self.logger.debug(f"Initial sync page {page_count}: {len(remote_media)} items")
 
             if not next_resume_token:
                 break
 
-    def _process_pages(self, progress: Progress, task_id: TaskID, sync_token: str, resume_token: str):
+    def _process_pages(self, progress: Progress, task_id: TaskID, sync_token: str, resume_token: str, progress_callback=None):
         """
         Process paginated results during delta sync.
 
@@ -1263,6 +1282,7 @@ class Client:
                 deleted=task.fields["deleted"] + len(media_keys_to_delete),
                 pages=task.fields["pages"] + 1,
             )
+            self._emit_cache_progress(progress_callback, progress, task_id)
 
             self.logger.debug(f"Delta sync page {page_count}: {len(remote_media)} items, {len(media_keys_to_delete)} deletions")
 

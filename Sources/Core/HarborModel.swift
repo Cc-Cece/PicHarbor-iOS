@@ -1135,12 +1135,13 @@ final class HarborModel: ObservableObject {
                 // hash lookup's canonical key. Refresh every version without
                 // retransmitting, including resources already marked confirmed.
                 if job.settings.live == .motion {
-                    for index in job.resources.indices {
+                    for index in job.resources.indices where !job.resources[index].confirmed || job.resources[index].remoteKey.isEmpty {
                         let result = try await engine.invoke("confirm_resource", payload(job.resources[index], account: job.account))
                         try checkpoint(job)
                         guard result["confirmed"] as? Bool == true,
                               let key = result["remote_key"] as? String, !key.isEmpty else { throw HarborError("REMOTE_NOT_VISIBLE") }
                         job.resources[index].remoteKey = key
+                        job.resources[index].confirmed = true
                     }
                 }
                 try await persist(job)

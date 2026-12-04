@@ -82,8 +82,11 @@ final class HarborCoreAdapter {
               let decoded = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return ["ok": false, "error": "ENGINE_ERROR"]
         }
-        MobileDiagnostics.shared.record("core.operation", task: (payload["task"] as? [String: Any])?["task_id"] as? String ?? "", fields: ["stage": action, "error_code": decoded["error"] as? String ?? ""])
-        if decoded["ok"] as? Bool == true { return decoded }
+        let ok = decoded["ok"] as? Bool == true
+        if action != "livelink_scope" || !ok {
+            MobileDiagnostics.shared.record("core.operation", task: (payload["task"] as? [String: Any])?["task_id"] as? String ?? "", fields: ["stage": action, "error_code": decoded["error"] as? String ?? ""])
+        }
+        if ok { return decoded }
         return ["ok": false, "error": decoded["error"] as? String ?? "ENGINE_ERROR"]
     }
 
