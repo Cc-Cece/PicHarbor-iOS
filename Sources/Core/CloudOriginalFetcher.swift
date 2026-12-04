@@ -34,6 +34,23 @@ struct CloudFetchQueueItem: Codable, Identifiable {
     var state: CloudFetchItemState
     var priorityUnbacked: Bool
     var createdAt: TimeInterval
+    var failureDomain: String?
+    var failureCode: Int?
+    var failureMessage: String?
+}
+
+struct CloudFetchFailureGroup: Identifiable {
+    let id: String
+    let title: String
+    let count: Int
+    let sampleDetail: String
+}
+
+private struct CloudFetchErrorInfo: Sendable {
+    let domain: String
+    let code: Int
+    let message: String
+    let isTransientNetwork: Bool
 }
 
 /// Standalone iCloud-to-local pre-fetcher, decoupled from Google Photos backup & LiveLink transfer.
@@ -73,6 +90,79 @@ final class CloudOriginalFetcher: ObservableObject {
     var skippedCount: Int { queue.filter { $0.state == .skipped }.count }
     var remainingCount: Int { queue.filter { $0.state == .queued || $0.state == .fetching }.count }
     var fraction: Double { totalCount == 0 ? 0 : Double(doneCount + skippedCount) / Double(totalCount) }
+
+    var failureSummaryGroups: [CloudFetchFailureGroup] {
+        var counts: [String: Int] = [:]
+        var samples: [String: String] = [:]
+        for item in queue where item.state == .failed {
+            let key = Self.failureCategoryKey(domain: item.failureDomain, code: item.failureCode)
+            counts[key, default: 0] += 1
+            if samples[key] == nil {
+                let dom = item.failureDomain ?? "unknown"
+                let code = item.failureCode.map(String.init) ?? "?"
+                let msg = item.failureMessage ?? ""
+                samples[key] = msg.isEmpty ? "\(dom) (\(code))" : "\(dom) (\(code)): \(msg)"
+            }
+        }
+        return counts
+            .map { key, count in
+                CloudFetchFailureGroup(
+                    id: key,
+                    title: Self.failureCategoryTitle(key),
+                    count: count,
+                    sampleDetail: samples[key] ?? ""
+                )
+            }
+            .sorted { $0.count != $1.count ? $0.count > $1.count : $0.id < $1.id }
+    }
+
+    var failureSummaryLine: String {
+        failureSummaryGroups.map { "\($0.title) ×\($0.count)" }.joined(separator: "、")
+    }
+
+    private static func failureCategoryKey(domain: String?, code: Int?) -> String {
+        guard let domain else { return "other" }
+        if domain == NSURLErrorDomain {
+            return "network"
+        }
+        if domain == PHPhotosErrorDomain {
+            if let code {
+                if code == PHPhotosError.networkAccessRequired.rawValue {
+                    return "network"
+                }
+                if code == PHPhotosError.accessUserDenied.rawValue || code == PHPhotosError.accessRestricted.rawValue {
+                    return "permission"
+                }
+                if code == PHPhotosError.notEnoughSpace.rawValue {
+                    return "space"
+                }
+            }
+            return "icloud"
+        }
+        if domain == NSPOSIXErrorDomain && code == 28 {
+            return "space"
+        }
+        if domain == NSCocoaErrorDomain && code == 640 {
+            return "space"
+        }
+        if domain == NSCocoaErrorDomain && code == 257 {
+            return "permission"
+        }
+        if domain.contains("CloudPhotoLibrary") || domain.contains("CPL") || domain.contains("CKError") {
+            return "icloud"
+        }
+        return "other"
+    }
+
+    private static func failureCategoryTitle(_ key: String) -> String {
+        switch key {
+        case "network": return L10n.text("网络错误")
+        case "icloud": return L10n.text("iCloud 未开启或同步暂停")
+        case "space": return L10n.text("存储空间不足")
+        case "permission": return L10n.text("相册权限受限")
+        default: return L10n.text("其他错误")
+        }
+    }
 
     private init() {
         let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -183,6 +273,13 @@ final class CloudOriginalFetcher: ObservableObject {
         paused = false
         running = true
         statusMessage = L10n.text("正在从 iCloud 拉取原图到本地…")
+        MobileDiagnostics.shared.record("cloud_fetch.start", fields: [
+            "total": queue.count,
+            "remaining": remainingCount,
+            "scope": scope.rawValue,
+            "wifi_only": wifiOnly,
+            "charging_only": chargingOnly,
+        ])
 
         workerTask = Task { [weak self] in
             guard let self else { return }
@@ -190,20 +287,34 @@ final class CloudOriginalFetcher: ObservableObject {
             var active = 0
             var nextIdx = 0
 
-            await withTaskGroup(of: (Int, CloudFetchItemState, PHAsset?).self) { group in
+            await withTaskGroup(of: (Int, CloudFetchItemState, PHAsset?, CloudFetchErrorInfo?).self) { group in
                 while active < maxWorkers, let (idx, localID) = self.dequeueNextIfReady(from: &nextIdx) {
                     active += 1
                     group.addTask(priority: .utility) {
                         let result = await Self.fetchAssetOriginal(localIdentifier: localID)
-                        return (idx, result.state, result.asset)
+                        return (idx, result.state, result.asset, result.error)
                     }
                 }
-                for await (idx, state, asset) in group {
+                for await (idx, state, asset, errInfo) in group {
                     active = max(0, active - 1)
                     if idx < self.queue.count {
                         self.queue[idx].state = state
-                        if state == .done, let asset {
-                            LocalAvailabilityScanner.shared.markLocal(asset)
+                        if state == .done {
+                            self.queue[idx].failureDomain = nil
+                            self.queue[idx].failureCode = nil
+                            self.queue[idx].failureMessage = nil
+                            if let asset {
+                                LocalAvailabilityScanner.shared.markLocal(asset)
+                            }
+                        } else if state == .failed {
+                            self.queue[idx].failureDomain = errInfo?.domain
+                            self.queue[idx].failureCode = errInfo?.code
+                            self.queue[idx].failureMessage = errInfo?.message
+                            MobileDiagnostics.shared.record("cloud_fetch.item_failed", fields: [
+                                "domain": errInfo?.domain ?? "unknown",
+                                "code": errInfo?.code ?? 0,
+                                "message": errInfo?.message ?? "",
+                            ])
                         }
                     }
                     if (self.doneCount + self.failedCount + self.skippedCount) % 10 == 0 {
@@ -213,7 +324,7 @@ final class CloudOriginalFetcher: ObservableObject {
                         active += 1
                         group.addTask(priority: .utility) {
                             let result = await Self.fetchAssetOriginal(localIdentifier: nextLocalID)
-                            return (nextItemIdx, result.state, result.asset)
+                            return (nextItemIdx, result.state, result.asset, result.error)
                         }
                     }
                 }
@@ -222,6 +333,13 @@ final class CloudOriginalFetcher: ObservableObject {
             self.persistQueue()
             self.running = false
             self.currentItemName = ""
+            MobileDiagnostics.shared.record("cloud_fetch.finish", fields: [
+                "total": self.totalCount,
+                "done": self.doneCount,
+                "failed": self.failedCount,
+                "skipped": self.skippedCount,
+                "paused": self.paused,
+            ])
             if self.doneCount > 0 {
                 Task { await HarborModel.shared.automaticScan() }
             }
@@ -246,6 +364,9 @@ final class CloudOriginalFetcher: ObservableObject {
     func retryFailed() {
         for i in queue.indices where queue[i].state == .failed {
             queue[i].state = .queued
+            queue[i].failureDomain = nil
+            queue[i].failureCode = nil
+            queue[i].failureMessage = nil
         }
         persistQueue()
         start()
@@ -300,25 +421,43 @@ final class CloudOriginalFetcher: ObservableObject {
         }
     }
 
-    nonisolated private static func fetchAssetOriginal(localIdentifier: String) async -> (state: CloudFetchItemState, asset: PHAsset?) {
+    nonisolated private static func isTransientNetworkError(_ error: NSError) -> Bool {
+        if error.domain == NSURLErrorDomain { return true }
+        if error.domain == PHPhotosErrorDomain && error.code == PHPhotosError.networkAccessRequired.rawValue { return true }
+        return false
+    }
+
+    nonisolated private static func fetchAssetOriginal(localIdentifier: String) async -> (state: CloudFetchItemState, asset: PHAsset?, error: CloudFetchErrorInfo?) {
         let fetched: PHAsset? = autoreleasepool {
             PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject
         }
-        guard let asset = fetched else { return (.skipped, nil) }
+        guard let asset = fetched else { return (.skipped, nil, nil) }
         let resources: [PHAssetResource] = autoreleasepool { AssetInformation.resources(asset) }
-        guard !resources.isEmpty else { return (.skipped, asset) }
+        guard !resources.isEmpty else { return (.skipped, asset, nil) }
 
+        let retryBackoffs: [UInt64] = [2, 5]
         for resource in resources {
-            if Task.isCancelled { return (.queued, asset) }
-            let ok = await streamMaterialize(resource)
-            if !ok { return (.failed, asset) }
+            var attempt = 0
+            while true {
+                if Task.isCancelled { return (.queued, asset, nil) }
+                if let err = await streamMaterialize(resource) {
+                    if err.isTransientNetwork && attempt < retryBackoffs.count {
+                        let delay = retryBackoffs[attempt]
+                        attempt += 1
+                        try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                        continue
+                    }
+                    return (.failed, asset, err)
+                }
+                break
+            }
         }
-        return (.done, asset)
+        return (.done, asset, nil)
     }
 
     /// Streams resource data with `isNetworkAccessAllowed = true` so iOS Photos materializes
     /// the original into its local library storage, discarding chunks immediately (zero RAM/sandbox copy).
-    nonisolated private static func streamMaterialize(_ resource: PHAssetResource) async -> Bool {
+    nonisolated private static func streamMaterialize(_ resource: PHAssetResource) async -> CloudFetchErrorInfo? {
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let lock = NSLock()
@@ -334,7 +473,19 @@ final class CloudOriginalFetcher: ObservableObject {
                         resumed = true
                         return true
                     }
-                    if shouldResume { continuation.resume(returning: error == nil) }
+                    guard shouldResume else { return }
+                    if let error {
+                        let ns = error as NSError
+                        let info = CloudFetchErrorInfo(
+                            domain: ns.domain,
+                            code: ns.code,
+                            message: ns.localizedDescription,
+                            isTransientNetwork: isTransientNetworkError(ns)
+                        )
+                        continuation.resume(returning: info)
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
                 })
                 lock.withLock { reqID = id }
             }

@@ -66,6 +66,10 @@ final class LocalAvailabilityScanner: ObservableObject {
         assets.filter { isLocalCached($0) == false }
     }
 
+    func localCount(in assets: [PHAsset]) -> Int {
+        assets.reduce(0) { $0 + (isLocalCached($1) == true ? 1 : 0) }
+    }
+
     func cloudOnlyCount(in assets: [PHAsset]) -> Int {
         assets.reduce(0) { $0 + (isLocalCached($1) == false ? 1 : 0) }
     }

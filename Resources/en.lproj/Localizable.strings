@@ -927,3 +927,17 @@
 "iCloud 待拉取" = "In iCloud";
 "iCloud 未下载（待拉取）：{0} 项" = "In iCloud (needs fetch): {0}";
 "拉取原图到本地" = "Fetch Originals";
+"另有 {0} 项 iCloud 未下载，不在本次备份内" = "{0} more items are in iCloud and not included in this backup";
+"本地" = "Local";
+"存储位置" = "Storage Location";
+"网络错误" = "Network Error";
+"iCloud 未开启或同步暂停" = "iCloud Disabled or Sync Paused";
+"存储空间不足" = "Insufficient Storage";
+"相册权限受限" = "Photos Access Restricted";
+"其他错误" = "Other Error";
+"查看失败原因（{0}）" = "View Failure Reasons ({0})";
+"暂无失败记录。" = "No failed items.";
+"失败原因汇总" = "Failure Summary";
+"拉取失败原因" = "Fetch Failure Reasons";
+"没有未下载的 iCloud 媒体" = "No Cloud-Only Media";
+"图库中所有可见项目的原图均已在本地。" = "All visible items in your library already have local originals.";

@@ -5,6 +5,18 @@ import AVKit
 
 private struct AssetSelection: Identifiable { var asset: PHAsset; var id: String { asset.localIdentifier } }
 
+private enum LibraryAvailabilityFilter: String, CaseIterable, Identifiable {
+    case all, local, cloud
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: return L10n.text("全部")
+        case .local: return L10n.text("本地")
+        case .cloud: return "iCloud"
+        }
+    }
+}
+
 struct LibraryView: View {
     @ObservedObject private var language = LanguagePreferences.shared
     @EnvironmentObject private var model: HarborModel
@@ -13,12 +25,29 @@ struct LibraryView: View {
     @State private var selected = Set<String>()
     @State private var filter = "all"
     @State private var backupFilter: LibraryBackupFilter = .all
+    @State private var availabilityFilter: LibraryAvailabilityFilter = .all
     @State private var album = ""
     @State private var detail: AssetSelection?
     @State private var confirm = false
     @State private var openCloudFetch = false
+    private func matchesAvailability(_ asset: PHAsset, _ mode: LibraryAvailabilityFilter) -> Bool {
+        switch mode {
+        case .all: return true
+        case .local: return localScanner.isLocalCached(asset) == true
+        case .cloud: return localScanner.isLocalCached(asset) != true
+        }
+    }
+    private func backupCount(_ mode: LibraryBackupFilter) -> Int {
+        model.library.filteredAssets(album: album, media: filter, backup: mode, account: model.account, completed: model.completedAssets)
+            .reduce(0) { $0 + (matchesAvailability($1, availabilityFilter) ? 1 : 0) }
+    }
+    private func availabilityCount(_ mode: LibraryAvailabilityFilter) -> Int {
+        model.library.filteredAssets(album: album, media: filter, backup: backupFilter, account: model.account, completed: model.completedAssets)
+            .reduce(0) { $0 + (matchesAvailability($1, mode) ? 1 : 0) }
+    }
     var assets: [PHAsset] {
         model.library.filteredAssets(album: album, media: filter, backup: backupFilter, account: model.account, completed: model.completedAssets)
+            .filter { matchesAvailability($0, availabilityFilter) }
     }
     var body: some View {
         VStack(spacing: 0) {
@@ -35,27 +64,19 @@ struct LibraryView: View {
                     Text(L10n.text("{0} 项", [String(describing: assets.count.formatted())])).font(.caption).foregroundStyle(.secondary)
                 }.padding(.horizontal).padding(.vertical, 10)
                 Picker(L10n.text("备份状态"), selection: $backupFilter) {
-                    ForEach(LibraryBackupFilter.allCases) { value in Text(value.title).tag(value) }
+                    ForEach(LibraryBackupFilter.allCases) { value in
+                        Text("\(value.title) (\(backupCount(value)))").tag(value)
+                    }
                 }.pickerStyle(.segmented).padding(.horizontal).accessibilityIdentifier("library.backupFilter")
+                Picker(L10n.text("存储位置"), selection: $availabilityFilter) {
+                    ForEach(LibraryAvailabilityFilter.allCases) { value in
+                        Text("\(value.title) (\(availabilityCount(value)))").tag(value)
+                    }
+                }.pickerStyle(.segmented).padding(.horizontal).padding(.top, 6).accessibilityIdentifier("library.availabilityFilter")
                 Text(L10n.text("备份状态以当前账号的记录为准。")).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.vertical, 6)
-                if localScanner.totalCount > 0 {
-                    HStack(spacing: 8) {
-                        Text(L10n.text("图库 {0} · 本地原图 {1} · iCloud 未下载 {2}", [
-                            String(localScanner.totalCount),
-                            String(localScanner.localOriginalCount),
-                            String(localScanner.cloudOnlyCount)
-                        ])).font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        if localScanner.cloudOnlyCount > 0 {
-                            NavigationLink { CloudFetchView() } label: {
-                                Text(L10n.text("拉取原图")).font(.caption.bold())
-                            }
-                        }
-                    }.padding(.horizontal).padding(.bottom, 6)
-                }
                 if assets.isEmpty { ContentUnavailableView(L10n.text("没有可显示的项目"), systemImage: "photo", description: Text(L10n.text("调整筛选条件或相册访问权限。"))) }
                 else {
-                    PhotoGrid(assets: assets, revisionKey: "\(model.library.revision):\(album):\(filter):\(backupFilter.rawValue):\(model.account):\(backupFilter == .all ? 0 : model.completedAssets.revision)", manager: model.library.images, selecting: selecting, selected: selected, states: model.assetStates, account: model.account) { asset in
+                    PhotoGrid(assets: assets, revisionKey: "\(model.library.revision):\(album):\(filter):\(backupFilter.rawValue):\(availabilityFilter.rawValue):\(localScanner.scannedCount):\(model.account):\(backupFilter == .all ? 0 : model.completedAssets.revision)", manager: model.library.images, selecting: selecting, selected: selected, states: model.assetStates, account: model.account) { asset in
                         if selecting {
                             if selected.contains(asset.localIdentifier) { selected.remove(asset.localIdentifier) } else { selected.insert(asset.localIdentifier) }
                         } else { detail = AssetSelection(asset: asset) }
@@ -92,7 +113,7 @@ struct LibraryView: View {
             }
         }
         .navigationTitle(L10n.text("照片"))
-        .navigationBarTitleDisplayMode(.large)
+        .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             localScanner.scheduleScan(assets: model.library.assets, revision: model.library.revision)
         }

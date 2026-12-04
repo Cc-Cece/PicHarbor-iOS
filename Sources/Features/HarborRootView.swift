@@ -116,7 +116,13 @@ struct BackupDashboard: View {
                         Spacer()
                         metric(L10n.text("本地待上传"), model.activeCount)
                         Spacer()
-                        metric(L10n.text("iCloud 待拉取"), localScanner.cloudOnlyCount)
+                        metric(L10n.text("可访问"), localScanner.localOriginalCount)
+                    }
+                    if localScanner.localOriginalCount > 0 {
+                        ProgressView(
+                            value: Double(min(model.completedCount, localScanner.localOriginalCount)),
+                            total: Double(max(1, localScanner.localOriginalCount))
+                        )
                     }
                     if localScanner.cloudOnlyCount > 0 {
                         NavigationLink { CloudFetchView() } label: {
@@ -161,7 +167,17 @@ struct BackupDashboard: View {
         .confirmationDialog(L10n.text("确认备份范围与设置"), isPresented: $confirm, titleVisibility: .visible) {
             Button(L10n.text("开始备份")) { Task { await model.enqueue(model.library.scope(model.settings)) } }
             Button(L10n.text("取消"), role: .cancel) {}
-        } message: { Text(L10n.text("{0} 项 · {1}\n{2} · {3}", [String(describing: model.library.scope(model.settings).count), String(describing: model.settings.quality.title), String(describing: model.settings.live.title), String(describing: model.settings.edits.title)])) }
+        } message: {
+            let scoped = model.library.scope(model.settings)
+            let localCount = localScanner.localCount(in: scoped)
+            let cloudCount = localScanner.cloudOnlyCount(in: scoped)
+            let base = L10n.text("{0} 项 · {1}\n{2} · {3}", [String(localCount), String(describing: model.settings.quality.title), String(describing: model.settings.live.title), String(describing: model.settings.edits.title)])
+            if cloudCount > 0 {
+                Text(base + "\n" + L10n.text("另有 {0} 项 iCloud 未下载，不在本次备份内", [String(cloudCount)]))
+            } else {
+                Text(base)
+            }
+        }
     }
     private func metric(_ title: String, _ value: Int) -> some View {
         VStack(alignment: .leading, spacing: 4) { Text(value.formatted()).font(.title2.bold()).monospacedDigit(); Text(title).font(.caption).foregroundStyle(.secondary) }
