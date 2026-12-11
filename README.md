@@ -1,3 +1,7 @@
+> [!WARNING]
+> This repository is archived. Development has moved to the unified mobile client: [PicHarbor-Mobile](https://github.com/Cc-Cece/PicHarbor-Mobile).
+>
+
 <div align="center">
 
 <img src="Resources/Assets.xcassets/AppIcon.appiconset/icon.png" width="96" height="96" alt="PicHarbor Logo" />
@@ -21,7 +25,7 @@ Native iOS client for Google Photos backup.
 </p>
 
 <p align="center">
-  Related: <a href="https://github.com/Cc-Cece/PicHarbor">Desktop</a> · <a href="https://github.com/Cc-Cece/PicHarbor-Android">Android</a>
+  Related: <a href="https://github.com/Cc-Cece/PicHarbor">Desktop</a> · <a href="https://github.com/Cc-Cece/PicHarbor-Mobile">Mobile (iOS & Android)</a>
 </p>
 
 </div>
